@@ -16,7 +16,8 @@ var branchFormatTokenPattern = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 // run-retention: a negative window is nonsensical), — when any Delta
 // field is configured — Delta.SourceDirs is non-empty (an sgd run with zero
 // source dirs would scan nothing, silently producing an always-empty
-// package), and ProjectDir is neither absolute nor ".."-bearing.
+// package), ProjectDir is neither absolute nor ".."-bearing, and the
+// optional release section is well-formed (see validateRelease).
 //
 // PRECONDITION: c MUST already have been through applyDefaults, i.e.
 // produced by Load — never a bare Config{} literal. Omitting
@@ -74,6 +75,10 @@ func (c Config) Validate() error {
 
 	if c.AI.Enabled && (c.AI.Endpoint == "" || c.AI.Model == "") {
 		return fmt.Errorf("config: ai is enabled but endpoint or model is empty")
+	}
+
+	if err := validateRelease(c); err != nil {
+		return err
 	}
 
 	// Sorted iteration (remediation-pass readability fix): Go's map iteration

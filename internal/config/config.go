@@ -169,6 +169,13 @@ type Config struct {
 	// Zero-value-safe (Enabled=false); see AIConfig.
 	AI AIConfig `yaml:"ai"`
 
+	// Release configures the read-only release board (HU-021). Optional
+	// and zero-value-safe: deliberately NOT defaulted in applyDefaults, so
+	// an omitted section stays the zero value — read the effective values
+	// through ReleaseEnvironments/ReleaseBranchPattern/
+	// ReleaseCandidateRequires. See ReleaseConfig.
+	Release ReleaseConfig `yaml:"release"`
+
 	// Gates maps a branch name or glob (e.g. "Release/*") to a per-
 	// environment deploy-gate entry — mirrors Sandboxes' own keying
 	// convention (see GateFor). An entirely omitted section, or every entry

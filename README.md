@@ -154,11 +154,29 @@ ai:
   enabled: false
   endpoint: "http://localhost:11434"
   model: "qwen2.5-coder:3b"
+
+# Release board (`deploydeck release status`). Optional: omit the block and
+# every key takes the default below.
+release:
+  # Board columns, in order. Default: branches.integration, then any other
+  # `branches` key (except integration/uat/production) sorted by key, then
+  # branches.uat.
+  environments: [INT, INTEG, UAT, UAT2]
+  # Glob that recognizes release branches. Default: "Release/*".
+  branchPattern: "Release/*"
+  # A story merged into ANY of these is a release candidate. Each entry must
+  # be one of the environments. Default: [branches.uat].
+  candidateRequires: [UAT, UAT2]
+  # How far back to look: Nd, Nw, Nm (days, weeks, calendar months) or a
+  # YYYY-MM-DD date. Default: since the previous release reached production
+  # (60 days when there is none).
+  window: 6w
 ```
 
 `branches`, `sandboxes`, `ticketPatterns`, `branchFormat` and `delta` are
 required; `projectDir`, `gates`, `quickDeploy` and `ai` are optional and
 default to off (`projectDir` defaults to a flat layout — see above).
+`release` is optional too; its defaults are noted in the block above.
 
 ## Use
 
