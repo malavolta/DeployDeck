@@ -24,6 +24,10 @@ const (
 	releaseBranchColumn     = "RAMA"
 	releaseReleaseColumn    = "RELEASE"
 	releaseProductionColumn = "MAIN"
+	releaseJiraColumn       = "JIRA"
+
+	// releaseNoData fills a cell that has nothing to show.
+	releaseNoData = "—"
 
 	releaseColumnGap    = "  "
 	releaseBoardIndent  = "  "
@@ -46,6 +50,169 @@ type releaseBoardView struct {
 	FetchKnown bool
 	// All lists the EN MAIN section instead of collapsing it to one line.
 	All bool
+	// Jira is what Jira says (jira-status, HU-023). The zero value means
+	// Jira did not take part, and the board is the one of HU-021.
+	Jira releaseJiraView
+}
+
+// The fixed reasons of the "Jira: no disponible (…)" line (S6).
+const (
+	releaseJiraNoCredentials = "sin credenciales; ejecutar: deploydeck jira login"
+	releaseJiraRejected      = "credenciales rechazadas; ejecutar: deploydeck jira login"
+)
+
+// The disagreement warnings between the board and Jira (S7).
+const (
+	releaseJiraNotReady   = "⚠ Jira no la da por lista"
+	releaseJiraDone       = "⚠ Jira la da por cerrada"
+	releaseJiraReadyEarly = "⚠ Jira la da por lista"
+	releaseJiraNotDone    = "⚠ Jira sin cerrar"
+)
+
+// releaseJiraIssue is what the renderers show of a Jira issue.
+type releaseJiraIssue struct {
+	Summary     string
+	Status      string
+	FixVersions []string
+}
+
+// releaseJiraView is the Jira side of the board and of the detail, as plain
+// values: the renderers never see a client. Everything in it that came from
+// Jira is remote text, and the renderers drop its control characters before
+// printing (S9).
+type releaseJiraView struct {
+	// Unavailable is why Jira was configured but could not be used. When
+	// set, the board gains the "no disponible" line and nothing else.
+	Unavailable string
+	// Fetched says the Jira data was read: the board gains the header line
+	// and the JIRA column, the detail its Jira lines.
+	Fetched bool
+	// Host is the host of jira.server.
+	Host string
+	// HasNext, NextName and NextDate are the next release; a zero NextDate
+	// is a release without a date. Today is the day the count starts from.
+	HasNext  bool
+	NextName string
+	NextDate time.Time
+	Today    time.Time
+	// Issues holds the issues Jira returned, by Story.Ticket.
+	Issues map[string]releaseJiraIssue
+	// ReadyStatuses and DoneStatuses are jira.readyStatuses and
+	// jira.doneStatuses.
+	ReadyStatuses []string
+	DoneStatuses  []string
+}
+
+// active reports whether the Jira data is shown.
+func (j releaseJiraView) active() bool {
+	return j.Fetched && j.Unavailable == ""
+}
+
+// headerLine is the S6 line, or "" when Jira did not take part.
+func (j releaseJiraView) headerLine() string {
+	switch {
+	case j.Unavailable != "":
+		return "Jira: no disponible (" + printable(j.Unavailable) + ")"
+	case !j.Fetched:
+		return ""
+	}
+
+	line := "Jira: " + j.Host
+	if !j.HasNext {
+		return line
+	}
+	line += " · próxima release: " + strings.TrimSpace(printable(j.NextName))
+	if j.NextDate.IsZero() {
+		return line
+	}
+
+	date := j.NextDate.Format(releaseDateLayout)
+	switch days := calendarDaysBetween(j.Today, j.NextDate); {
+	case days == 0:
+		return line + " (" + date + ", es hoy)"
+	case days == 1:
+		return line + " (" + date + ", faltan 1 día)"
+	case days > 1:
+		return fmt.Sprintf("%s (%s, faltan %d días)", line, date, days)
+	default:
+		// A past date is never the next release; say the date and no count.
+		return line + " (" + date + ")"
+	}
+}
+
+// calendarDaysBetween counts the calendar days from the date of from to the
+// date of to. Counting on UTC midnights keeps a daylight-saving change in
+// between from adding or dropping a day.
+func calendarDaysBetween(from, to time.Time) int {
+	fromYear, fromMonth, fromDay := from.Date()
+	toYear, toMonth, toDay := to.Date()
+	start := time.Date(fromYear, fromMonth, fromDay, 0, 0, 0, 0, time.UTC)
+	end := time.Date(toYear, toMonth, toDay, 0, 0, 0, 0, time.UTC)
+	return int(end.Sub(start).Hours() / 24)
+}
+
+// issue returns the Jira data of a row. Rows without ticket never have any.
+func (j releaseJiraView) issue(story release.Story) (releaseJiraIssue, bool) {
+	if !j.active() || story.Ticket == "" {
+		return releaseJiraIssue{}, false
+	}
+	issue, ok := j.Issues[story.Ticket]
+	return issue, ok
+}
+
+// status is the JIRA cell of a row: the status name without control
+// characters or surrounding spaces, or "" when there is none to show.
+func (j releaseJiraView) status(story release.Story) string {
+	issue, ok := j.issue(story)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(printable(issue.Status))
+}
+
+// warning is the disagreement between the row's state and its Jira status
+// (S7), or "". A rule needs the lists it mentions to be configured, and
+// "Jira la da por cerrada" wins over the other warnings.
+func (j releaseJiraView) warning(story release.Story) string {
+	status := j.status(story)
+	if status == "" {
+		return ""
+	}
+	hasReady, hasDone := len(j.ReadyStatuses) > 0, len(j.DoneStatuses) > 0
+	ready, done := releaseStatusIn(status, j.ReadyStatuses), releaseStatusIn(status, j.DoneStatuses)
+
+	switch story.State {
+	case release.StateCandidate, release.StateInRelease:
+		switch {
+		case hasDone && done:
+			return releaseJiraDone
+		case hasReady && !ready:
+			return releaseJiraNotReady
+		}
+	case release.StateInProgress:
+		switch {
+		case hasDone && done:
+			return releaseJiraDone
+		case hasReady && ready:
+			return releaseJiraReadyEarly
+		}
+	case release.StateInProduction:
+		if hasDone && !done {
+			return releaseJiraNotDone
+		}
+	}
+	return ""
+}
+
+// releaseStatusIn compares status names case-insensitively after trimming.
+func releaseStatusIn(status string, names []string) bool {
+	status = strings.TrimSpace(status)
+	for _, name := range names {
+		if strings.EqualFold(status, strings.TrimSpace(name)) {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseColumn is one ✔/· column of the board.
@@ -69,6 +236,9 @@ func renderReleaseBoard(w io.Writer, view releaseBoardView) {
 	if board.ReleaseBranch != "" {
 		fmt.Fprintf(w, "Rama de release: %s\n", board.ReleaseBranch)
 	}
+	if line := view.Jira.headerLine(); line != "" {
+		fmt.Fprintln(w, line)
+	}
 	fmt.Fprintln(w)
 
 	if len(board.Stories) == 0 {
@@ -83,12 +253,12 @@ func renderReleaseBoard(w io.Writer, view releaseBoardView) {
 	noTicket := board.ByState(release.StateNoTicket)
 	inProduction := board.ByState(release.StateInProduction)
 
-	renderReleaseSection(w, "CANDIDATAS", candidates, columns)
-	renderReleaseSection(w, "EN CURSO", inProgress, columns)
-	renderReleaseSection(w, "EN RELEASE", inRelease, columns)
-	renderReleaseSection(w, "SIN TICKET", noTicket, columns)
+	renderReleaseSection(w, "CANDIDATAS", candidates, columns, view.Jira)
+	renderReleaseSection(w, "EN CURSO", inProgress, columns, view.Jira)
+	renderReleaseSection(w, "EN RELEASE", inRelease, columns, view.Jira)
+	renderReleaseSection(w, "SIN TICKET", noTicket, columns, view.Jira)
 	if view.All {
-		renderReleaseSection(w, "EN MAIN", inProduction, columns)
+		renderReleaseSection(w, "EN MAIN", inProduction, columns, view.Jira)
 	} else if len(inProduction) > 0 {
 		fmt.Fprintf(w, "EN MAIN (%d) — usar --all para listarlas\n\n", len(inProduction))
 	}
@@ -134,15 +304,24 @@ func releaseColumns(board release.Board) []releaseColumn {
 // renderReleaseSection writes one section followed by a blank line, or
 // nothing when it has no rows. The HISTORIA column is as wide as the
 // section's longest key (or the header word), every ✔/· column as wide as
-// its name, and RAMA is last and unpadded.
-func renderReleaseSection(w io.Writer, title string, stories []release.Story, columns []releaseColumn) {
+// its name, and RAMA is last and unpadded. With Jira data a JIRA column sits
+// between MAIN and RAMA, as wide as the section's longest status (S7), and
+// the row's Jira warning follows its annotation.
+func renderReleaseSection(w io.Writer, title string, stories []release.Story, columns []releaseColumn, jira releaseJiraView) {
 	if len(stories) == 0 {
 		return
 	}
+	withJira := jira.active()
 
 	keyWidth := utf8.RuneCountInString(releaseStoryColumn)
-	for _, story := range stories {
+	jiraWidth := utf8.RuneCountInString(releaseJiraColumn)
+	statuses := make([]string, len(stories))
+	for i, story := range stories {
 		keyWidth = max(keyWidth, utf8.RuneCountInString(story.Key))
+		if statuses[i] = jira.status(story); statuses[i] == "" {
+			statuses[i] = releaseNoData
+		}
+		jiraWidth = max(jiraWidth, utf8.RuneCountInString(statuses[i]))
 	}
 
 	fmt.Fprintf(w, "%s (%d)\n", title, len(stories))
@@ -151,10 +330,13 @@ func renderReleaseSection(w io.Writer, title string, stories []release.Story, co
 	for _, column := range columns {
 		header = append(header, column.name)
 	}
+	if withJira {
+		header = append(header, padRight(releaseJiraColumn, jiraWidth))
+	}
 	header = append(header, releaseBranchColumn)
 	writeReleaseLine(w, releaseBoardIndent, header)
 
-	for _, story := range stories {
+	for i, story := range stories {
 		cells := []string{padRight(story.Key, keyWidth)}
 		for _, column := range columns {
 			mark := releaseNotMerged
@@ -163,9 +345,15 @@ func renderReleaseSection(w io.Writer, title string, stories []release.Story, co
 			}
 			cells = append(cells, padRight(mark, utf8.RuneCountInString(column.name)))
 		}
+		if withJira {
+			cells = append(cells, padRight(statuses[i], jiraWidth))
+		}
 		cells = append(cells, story.Branch)
 		if annotation := releaseAnnotation(story); annotation != "" {
 			cells = append(cells, annotation)
+		}
+		if warning := jira.warning(story); warning != "" {
+			cells = append(cells, warning)
 		}
 		writeReleaseLine(w, releaseBoardIndent, cells)
 	}
@@ -200,14 +388,26 @@ func releaseAnnotation(story release.Story) string {
 // was given, MAIN, and the state line. A ticket with no row is an error and
 // writes nothing.
 func renderReleaseDetail(w io.Writer, board release.Board, ticket string) error {
+	return renderReleaseDetailWith(w, board, ticket, releaseJiraView{})
+}
+
+// renderReleaseDetailWith is renderReleaseDetail plus what Jira says about
+// the ticket (jira-status S8): the summary on the first line, a JIRA line
+// after MAIN and the Jira warning as the last line. Without Jira data for
+// the ticket the block is exactly renderReleaseDetail's.
+func renderReleaseDetailWith(w io.Writer, board release.Board, ticket string, jira releaseJiraView) error {
 	story, ok := releaseStoryByTicket(board, ticket)
 	if !ok {
 		return fmt.Errorf("no data for %s in the window", ticket)
 	}
+	issue, withJira := jira.issue(story)
 
 	withRelease := board.ReleaseBranch != ""
 
 	labelWidth := utf8.RuneCountInString(releaseProductionColumn)
+	if withJira {
+		labelWidth = max(labelWidth, utf8.RuneCountInString(releaseJiraColumn))
+	}
 	if withRelease {
 		labelWidth = max(labelWidth, utf8.RuneCountInString(releaseReleaseColumn))
 	}
@@ -219,7 +419,11 @@ func renderReleaseDetail(w io.Writer, board release.Board, ticket string) error 
 		}
 	}
 
-	fmt.Fprintln(w, story.Key)
+	title := story.Key
+	if summary := strings.TrimSpace(printable(issue.Summary)); summary != "" {
+		title += " — " + summary
+	}
+	fmt.Fprintln(w, title)
 	for _, environment := range board.Environments {
 		label := padRight(environment, labelWidth)
 		merges := story.Merges[environment]
@@ -249,6 +453,9 @@ func renderReleaseDetail(w io.Writer, board release.Board, ticket string) error 
 		production = "MERGEADO"
 	}
 	writeReleaseLine(w, releaseDetailIndent, []string{padRight(releaseProductionColumn, labelWidth), production})
+	if withJira {
+		writeReleaseLine(w, releaseDetailIndent, []string{padRight(releaseJiraColumn, labelWidth), releaseJiraDetailValue(jira.status(story), issue.FixVersions)})
+	}
 
 	fmt.Fprintln(w, releaseStateLine(story, board.ReleaseBranch))
 	if story.State == release.StateCandidate {
@@ -256,7 +463,30 @@ func renderReleaseDetail(w io.Writer, board release.Board, ticket string) error 
 			fmt.Fprintln(w, annotation)
 		}
 	}
+	if warning := jira.warning(story); warning != "" {
+		fmt.Fprintln(w, warning)
+	}
 	return nil
+}
+
+// releaseJiraDetailValue is the value of the detail's JIRA line: the status
+// (— when there is none), then " · " and the fix versions joined by ", "
+// when there are any. Version names lose their control characters; one
+// that is empty afterwards is left out.
+func releaseJiraDetailValue(status string, fixVersions []string) string {
+	if status == "" {
+		status = releaseNoData
+	}
+	var versions []string
+	for _, version := range fixVersions {
+		if version = strings.TrimSpace(printable(version)); version != "" {
+			versions = append(versions, version)
+		}
+	}
+	if len(versions) == 0 {
+		return status
+	}
+	return status + " · " + strings.Join(versions, ", ")
 }
 
 // releaseStoryByTicket finds the row of a ticket. No-ticket rows never

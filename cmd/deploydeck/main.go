@@ -49,10 +49,11 @@ type Deps struct {
 	// wires the real program; tests inject a fake to assert routing without
 	// launching a terminal program.
 	RunTUI func(dir string) error
-	// Jira returns the collaborators of the `jira` commands (credential
-	// store, environment, HTTP client, terminal). main() wires
-	// defaultJiraDeps; tests inject fakes. Nil makes every jira command
-	// fail instead of reaching for the real credential store.
+	// Jira returns the collaborators of the `jira` commands and of the Jira
+	// part of `release status` (credential store, environment, HTTP client,
+	// terminal). main() wires defaultJiraDeps; tests inject fakes. Nil makes
+	// every jira command fail, and `release status` report Jira as
+	// unavailable, instead of reaching for the real credential store.
 	Jira func() jiraDeps
 }
 
@@ -78,7 +79,7 @@ func newRootCmd(deps Deps) *cobra.Command {
 
 	root.AddCommand(newDoctorCmd(deps))
 	root.AddCommand(newRunsCmd())
-	root.AddCommand(newReleaseCmd())
+	root.AddCommand(newReleaseCmd(deps))
 	root.AddCommand(newPRCmd())
 	root.AddCommand(newJiraCmd(deps))
 
