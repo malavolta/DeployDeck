@@ -73,8 +73,21 @@ func TestBoardAgainstRealRepository(t *testing.T) {
 	runGit(t, dir, "checkout", "UAT")
 	runGit(t, dir, "merge", "--no-ff", "-m", "Merge pull request #8 from acme/feature/PROJ-2-UAT", "feature/PROJ-2-UAT")
 
+	// PROJ-3: the -UAT branch is built by MERGING its base in, so the base
+	// already contains the three shared commits by identity and git cherry
+	// lists only the extra one (L8).
+	runGit(t, dir, "checkout", "-b", "feature/PROJ-3", "main")
+	commitFile(t, dir, "three-a.txt", "PROJ-3 work a")
+	commitFile(t, dir, "three-b.txt", "PROJ-3 work b")
+	commitFile(t, dir, "three-c.txt", "PROJ-3 work c")
+	runGit(t, dir, "checkout", "-b", "feature/PROJ-3-UAT", "UAT")
+	runGit(t, dir, "merge", "--no-ff", "-m", "Merge branch 'feature/PROJ-3' into feature/PROJ-3-UAT", "feature/PROJ-3")
+	commitFile(t, dir, "three-extra.txt", "PROJ-3 fix made only in UAT")
+	runGit(t, dir, "checkout", "UAT")
+	runGit(t, dir, "merge", "--no-ff", "-m", "Merge pull request #9 from acme/feature/PROJ-3-UAT", "feature/PROJ-3-UAT")
+
 	// Publish remote-tracking refs without a real remote.
-	for _, name := range []string{"main", "UAT", "feature/PROJ-1", "feature/PROJ-2"} {
+	for _, name := range []string{"main", "UAT", "feature/PROJ-1", "feature/PROJ-2", "feature/PROJ-3"} {
 		runGit(t, dir, "update-ref", "refs/remotes/origin/"+name, name)
 	}
 
@@ -100,8 +113,8 @@ func TestBoardAgainstRealRepository(t *testing.T) {
 	if board.Window.Explicit || board.Window.PreviousRelease != "" {
 		t.Errorf("Window = %+v, want the automatic 60-day fallback", board.Window)
 	}
-	if !reflect.DeepEqual(keysOf(board.Stories), []string{"PROJ-1", "PROJ-2"}) {
-		t.Fatalf("keys = %v, want [PROJ-1 PROJ-2]", keysOf(board.Stories))
+	if !reflect.DeepEqual(keysOf(board.Stories), []string{"PROJ-1", "PROJ-2", "PROJ-3"}) {
+		t.Fatalf("keys = %v, want [PROJ-1 PROJ-2 PROJ-3]", keysOf(board.Stories))
 	}
 
 	one := board.Stories[0]
@@ -127,5 +140,17 @@ func TestBoardAgainstRealRepository(t *testing.T) {
 	}
 	if want := (release.BaseCheck{Status: release.BaseDiffers, Total: 2, Unmatched: 1}); two.Base != want {
 		t.Errorf("PROJ-2 Base = %+v, want %+v", two.Base, want)
+	}
+
+	three := board.Stories[2]
+	if three.State != release.StateCandidate {
+		t.Errorf("PROJ-3 State = %v, want StateCandidate", three.State)
+	}
+	if merges := three.Merges["UAT"]; len(merges) != 1 || merges[0].PR != 9 {
+		t.Errorf("PROJ-3 Merges[UAT] = %+v, want the single PR 9 merge", merges)
+	}
+	// Three base commits plus the extra one; the inner merge is not counted.
+	if want := (release.BaseCheck{Status: release.BaseDiffers, Total: 4, Unmatched: 1}); three.Base != want {
+		t.Errorf("PROJ-3 Base = %+v, want %+v", three.Base, want)
 	}
 }

@@ -21,6 +21,8 @@ type fakeGit struct {
 	reachable   map[string][]git.Commit
 	cherry      map[string]map[string]byte
 	cherryErr   map[string]error
+	count       map[string]int
+	countErr    map[string]error
 	calls       []string
 }
 
@@ -45,6 +47,14 @@ func (f *fakeGit) CherryLimited(_ context.Context, _, upstream, head, limit stri
 		return nil, err
 	}
 	return f.cherry[key], nil
+}
+
+func (f *fakeGit) CountNonMergeCommits(_ context.Context, _, rev string) (int, error) {
+	f.calls = append(f.calls, "count "+rev)
+	if err := f.countErr[rev]; err != nil {
+		return 0, err
+	}
+	return f.count[rev], nil
 }
 
 func (f *fakeGit) RemoteBranchNames(_ context.Context, _ string) ([]string, error) {

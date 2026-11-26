@@ -8,7 +8,12 @@ import (
 // CompareBases fills Story.Base on every StateCandidate row of board: each
 // of the row's merges into a CandidateRequires environment is compared with
 // its base branch (the remote branch named like the merge source's base
-// name, case-insensitively) through `git cherry origin/<base> M^2 M^1`.
+// name, case-insensitively). With merge commit M, Total adds the merge's
+// commits, i.e. the non-merge commits of M^1..M^2, and Unmatched adds the
+// `+` lines of `git cherry origin/<base> M^2 M^1`. The two come from
+// different commands on purpose: git cherry omits the commits the base
+// already contains by identity (a -UAT branch built by merging its base
+// in), so its line count is not the total.
 //
 // It never changes a state and never fails: a row none of whose merges has
 // a base branch is BaseMissing, and a comparison that cannot be made makes
@@ -49,8 +54,13 @@ func compareStory(ctx context.Context, g GitReader, dir string, story Story, rem
 				return BaseCheck{Status: BaseUnknown}
 			}
 
+			total, err := g.CountNonMergeCommits(ctx, dir, m.Parents[0]+".."+m.Parents[1])
+			if err != nil {
+				return BaseCheck{Status: BaseUnknown}
+			}
+
 			check.Status = BaseMatches
-			check.Total += len(marks)
+			check.Total += total
 			for _, mark := range marks {
 				if mark == '+' {
 					check.Unmatched++

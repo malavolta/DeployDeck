@@ -345,3 +345,63 @@ func TestService_LastFetch_NonZeroExit_ReturnsStderr(t *testing.T) {
 		t.Errorf("error %q does not carry git's stderr", err)
 	}
 }
+
+func TestService_CountNonMergeCommits_SendsExactArgvAndParsesCount(t *testing.T) {
+	runner := fakeRunnerAtRoot("/repo")
+	rev := mergeSHA + "^1.." + mergeSHA + "^2"
+	wantArgs := []string{"rev-list", "--no-merges", "--count", rev}
+	runner.When("git", wantArgs, exec.CommandResult{ExitCode: 0, Stdout: []byte("12\n")})
+
+	count, err := git.New(runner).CountNonMergeCommits(context.Background(), "/repo", rev)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if got := lastCallArgs(t, runner); !reflect.DeepEqual(got, wantArgs) {
+		t.Fatalf("argv = %q, want %q", got, wantArgs)
+	}
+	if count != 12 {
+		t.Fatalf("count = %d, want 12", count)
+	}
+}
+
+func TestService_CountNonMergeCommits_NonZeroExit_ReturnsStderr(t *testing.T) {
+	runner := fakeRunnerAtRoot("/repo")
+	runner.When("git", []string{"rev-list", "--no-merges", "--count", "a..origin/NOPE"}, exec.CommandResult{
+		ExitCode: 128,
+		Stderr:   []byte("fatal: bad revision 'a..origin/NOPE'\n"),
+	})
+
+	count, err := git.New(runner).CountNonMergeCommits(context.Background(), "/repo", "a..origin/NOPE")
+	if err == nil {
+		t.Fatalf("expected an error, got count: %d", count)
+	}
+	if count != 0 {
+		t.Errorf("expected count 0 on error, got %d", count)
+	}
+	if !strings.Contains(err.Error(), "fatal: bad revision 'a..origin/NOPE'") {
+		t.Errorf("error %q does not carry git's stderr", err)
+	}
+	if strings.HasSuffix(err.Error(), "\n") {
+		t.Errorf("error %q carries untrimmed stderr", err)
+	}
+}
+
+func TestService_CountNonMergeCommits_NonNumericOutput_ReturnsError(t *testing.T) {
+	for _, stdout := range []string{"", "\n", "twelve\n", "12 commits\n", "-3\n"} {
+		t.Run(stdout, func(t *testing.T) {
+			runner := fakeRunnerAtRoot("/repo")
+			runner.When("git", []string{"rev-list", "--no-merges", "--count", "a..b"}, exec.CommandResult{ExitCode: 0, Stdout: []byte(stdout)})
+
+			count, err := git.New(runner).CountNonMergeCommits(context.Background(), "/repo", "a..b")
+			if err == nil {
+				t.Fatalf("expected an error for output %q, got count: %d", stdout, count)
+			}
+			if count != 0 {
+				t.Errorf("expected count 0 on error, got %d", count)
+			}
+			if !strings.Contains(err.Error(), "a..b") {
+				t.Errorf("error %q does not name the revision", err)
+			}
+		})
+	}
+}
