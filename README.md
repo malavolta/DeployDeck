@@ -390,9 +390,14 @@ is a configuration error and fails the command, as it does for the `jira`
 commands.
 
 Jira is only read — identity, the board's issues and the project's versions —
-and nothing read from it is written anywhere but the terminal. Summaries and
-status names are remote text: their control characters are removed before they
-are printed.
+and nothing read from it is written anywhere but the terminal. Summaries,
+status names and version names are remote text and are cleaned before they are
+printed: control characters and invisible format characters (bidirectional
+overrides, zero-width characters) are removed and every run of whitespace
+becomes one space. In the board a status longer than 40 characters is shortened
+to 39 plus `…`; the detail prints it whole. Everything one run asks Jira shares
+a 30-second limit; past it Jira is reported as unavailable and the board is
+printed without it.
 
 ## Jira
 

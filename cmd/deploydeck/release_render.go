@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/malavolta/DeployDeck/internal/release"
@@ -69,6 +70,37 @@ const (
 	releaseJiraNotDone    = "⚠ Jira sin cerrar"
 )
 
+// releaseJiraStatusMax is the longest status the board's JIRA column
+// prints whole (S9); a longer one is cut to one character less plus "…".
+const releaseJiraStatusMax = 40
+
+// releaseJiraText cleans a string that came from Jira (summary, status, fix
+// version or version name) so that it cannot forge board lines or terminal
+// sequences (S9): control characters (Cc), format characters (Cf: bidi
+// overrides and isolates, zero-width characters, soft hyphen, BOM) and the
+// line and paragraph separators are removed, then every run of whitespace
+// becomes one space and the ends are trimmed, so the text cannot imitate
+// the two-space gap between a row's cells and warnings. Cleaning a clean
+// string changes nothing.
+func releaseJiraText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, printable(s))
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// releaseJiraBoardStatus is a cleaned status as the board's JIRA column
+// shows it: whole up to releaseJiraStatusMax characters, otherwise cut.
+func releaseJiraBoardStatus(status string) string {
+	if utf8.RuneCountInString(status) <= releaseJiraStatusMax {
+		return status
+	}
+	return string([]rune(status)[:releaseJiraStatusMax-1]) + "…"
+}
+
 // releaseJiraIssue is what the renderers show of a Jira issue.
 type releaseJiraIssue struct {
 	Summary     string
@@ -78,8 +110,8 @@ type releaseJiraIssue struct {
 
 // releaseJiraView is the Jira side of the board and of the detail, as plain
 // values: the renderers never see a client. Everything in it that came from
-// Jira is remote text, and the renderers drop its control characters before
-// printing (S9).
+// Jira is remote text: the command cleans it when it fills the view, and
+// the renderers clean it again before printing (releaseJiraText, S9).
 type releaseJiraView struct {
 	// Unavailable is why Jira was configured but could not be used. When
 	// set, the board gains the "no disponible" line and nothing else.
@@ -121,7 +153,7 @@ func (j releaseJiraView) headerLine() string {
 	if !j.HasNext {
 		return line
 	}
-	line += " · próxima release: " + strings.TrimSpace(printable(j.NextName))
+	line += " · próxima release: " + releaseJiraText(j.NextName)
 	if j.NextDate.IsZero() {
 		return line
 	}
@@ -160,14 +192,15 @@ func (j releaseJiraView) issue(story release.Story) (releaseJiraIssue, bool) {
 	return issue, ok
 }
 
-// status is the JIRA cell of a row: the status name without control
-// characters or surrounding spaces, or "" when there is none to show.
+// status is the Jira status of a row, cleaned and whole, or "" when there
+// is none to show. The warning rules and the detail use it as it is; the
+// board's JIRA cell is releaseJiraBoardStatus of it.
 func (j releaseJiraView) status(story release.Story) string {
 	issue, ok := j.issue(story)
 	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(printable(issue.Status))
+	return releaseJiraText(issue.Status)
 }
 
 // warning is the disagreement between the row's state and its Jira status
@@ -205,10 +238,12 @@ func (j releaseJiraView) warning(story release.Story) string {
 }
 
 // releaseStatusIn compares status names case-insensitively after trimming.
+// The configured names are cleaned like the status they are compared with
+// (releaseJiraText), so one written with two spaces still matches.
 func releaseStatusIn(status string, names []string) bool {
-	status = strings.TrimSpace(status)
+	status = releaseJiraText(status)
 	for _, name := range names {
-		if strings.EqualFold(status, strings.TrimSpace(name)) {
+		if strings.EqualFold(status, releaseJiraText(name)) {
 			return true
 		}
 	}
@@ -305,8 +340,9 @@ func releaseColumns(board release.Board) []releaseColumn {
 // nothing when it has no rows. The HISTORIA column is as wide as the
 // section's longest key (or the header word), every ✔/· column as wide as
 // its name, and RAMA is last and unpadded. With Jira data a JIRA column sits
-// between MAIN and RAMA, as wide as the section's longest status (S7), and
-// the row's Jira warning follows its annotation.
+// between MAIN and RAMA, as wide as the section's longest status as printed
+// (S7; a long one is cut, S9), and the row's Jira warning, which is decided
+// on the whole status, follows its annotation.
 func renderReleaseSection(w io.Writer, title string, stories []release.Story, columns []releaseColumn, jira releaseJiraView) {
 	if len(stories) == 0 {
 		return
@@ -318,7 +354,7 @@ func renderReleaseSection(w io.Writer, title string, stories []release.Story, co
 	statuses := make([]string, len(stories))
 	for i, story := range stories {
 		keyWidth = max(keyWidth, utf8.RuneCountInString(story.Key))
-		if statuses[i] = jira.status(story); statuses[i] == "" {
+		if statuses[i] = releaseJiraBoardStatus(jira.status(story)); statuses[i] == "" {
 			statuses[i] = releaseNoData
 		}
 		jiraWidth = max(jiraWidth, utf8.RuneCountInString(statuses[i]))
@@ -420,7 +456,7 @@ func renderReleaseDetailWith(w io.Writer, board release.Board, ticket string, ji
 	}
 
 	title := story.Key
-	if summary := strings.TrimSpace(printable(issue.Summary)); summary != "" {
+	if summary := releaseJiraText(issue.Summary); summary != "" {
 		title += " — " + summary
 	}
 	fmt.Fprintln(w, title)
@@ -471,7 +507,7 @@ func renderReleaseDetailWith(w io.Writer, board release.Board, ticket string, ji
 
 // releaseJiraDetailValue is the value of the detail's JIRA line: the status
 // (— when there is none), then " · " and the fix versions joined by ", "
-// when there are any. Version names lose their control characters; one
+// when there are any. Version names are cleaned (releaseJiraText); one
 // that is empty afterwards is left out.
 func releaseJiraDetailValue(status string, fixVersions []string) string {
 	if status == "" {
@@ -479,7 +515,7 @@ func releaseJiraDetailValue(status string, fixVersions []string) string {
 	}
 	var versions []string
 	for _, version := range fixVersions {
-		if version = strings.TrimSpace(printable(version)); version != "" {
+		if version = releaseJiraText(version); version != "" {
 			versions = append(versions, version)
 		}
 	}

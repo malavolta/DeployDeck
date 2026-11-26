@@ -1,6 +1,6 @@
 # Tasks: Jira Status
 
-Strict TDD: every code task is RED (failing test first) then GREEN (minimal code). Source of truth: `odd/tasks/jira-status.md` (S1 to S9). T1 is commit `117950c`; T2 is the command wiring, the renderers and the documentation; T3 is the independent verification.
+Strict TDD: every code task is RED (failing test first) then GREEN (minimal code). Source of truth: `odd/tasks/jira-status.md` (S1 to S9). T1 is commit `117950c`; T2 is the command wiring, the renderers and the documentation; T4 is the hardening accepted from the independent verification (S9 extended, S9b); T3 is the independent verification.
 
 ## Phase 1: Configuration (S4) — T1
 
@@ -38,3 +38,11 @@ Strict TDD: every code task is RED (failing test first) then GREEN (minimal code
 ## Phase 7: Verification — T3
 
 - [ ] 7.1 Independent verification of S1 to S9, a real check against `acme.atlassian.net`, and the full suite.
+
+## Phase 8: Hardening (S9, S9b) — T4
+
+- [x] 8.1 RED: `cmd/deploydeck/release_jira_test.go`: format characters (U+202E, U+2066, U+200B, U+FEFF, U+00AD) and U+2028/U+2029 removed in the board and the detail; a status `X  ⚠ Jira la da por cerrada` printed with single spaces, for five kinds of whitespace; a 60-character status cut to 39 plus `…` in the board, whole in the detail, still matching a `readyStatuses` entry given in full, and a look-alike sharing its first 39 characters not matching; the fetch layer alone storing clean values; a token echoed with a removable character in the middle; a stalled identity, search or versions request, and three slow requests that add up, under a shortened deadline.
+- [x] 8.2 GREEN: `cmd/deploydeck/release_render.go`: `releaseJiraText` (calls `printable`, then removes Cf and the separators and collapses whitespace), used by the renderer and by the fetch layer; `releaseJiraBoardStatus` (the 40-character cap) for the board cell only; the configured status names cleaned the same way before comparing. `cmd/deploydeck/release_jira.go`: redact, clean, redact again; `releaseJiraDeadline` (30 seconds) as one `context.WithTimeout` over identity, searches and versions.
+- [x] 8.3 Regression tests from the verification, green on arrival and each checked by a mutation where the code is in scope: `releaseJiraNumber` boundaries; the fetch layer cleans and redacts on its own (the mutation that had survived); "Jira la da por cerrada" wins on an `EN CURSO` row whose status is in both lists; `internal/jira/search_test.go`: a hostile `nextPageToken` stays one encoded value.
+- [x] 8.4 PRESERVE: every pre-existing test passes unedited, including the S7 and S8 samples and the `jira login/status/logout` tests (`printable` is unchanged); differential check of `release status`, `--all` and the detail between the binary of `91c0ecf` and this change: stdout, stderr and exit code identical.
+- [x] 8.5 Documentation: `README.md` ("Jira on the board": cleaning, the shortened status, the 30-second limit); this change's spec (the time-limit requirement, the S9 scenarios), design (decisions, threat matrix) and tasks.

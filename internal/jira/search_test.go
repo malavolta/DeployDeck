@@ -272,6 +272,42 @@ func TestIssues_FollowsNextPageToken(t *testing.T) {
 	}
 }
 
+// TestIssues_HostileNextPageTokenIsEncoded: a token shaped like more query
+// parameters stays one encoded value; it cannot replace the JQL, raise
+// maxResults or cut the query with a fragment.
+func TestIssues_HostileNextPageTokenIsEncoded(t *testing.T) {
+	const hostile = "x&jql=project=SECRET&maxResults=9999#f"
+	var log searchLog
+	client, _ := newJira(t, func(w http.ResponseWriter, r *http.Request) {
+		if log.add(r) == 1 {
+			respond(http.StatusOK, `{"issues":[],"nextPageToken":"`+hostile+`","isLast":false}`)(w, r)
+			return
+		}
+		respond(http.StatusOK, emptyLastPage)(w, r)
+	})
+
+	if _, err := client.Issues(context.Background(), "AB", []int{1, 2}); err != nil {
+		t.Fatalf("Issues() error = %v", err)
+	}
+
+	requests := log.all()
+	if len(requests) != 2 {
+		t.Fatalf("server received %d requests, want 2", len(requests))
+	}
+	want := url.Values{
+		"jql":           {"key in (AB-1, AB-2)"},
+		"fields":        {"summary,status,fixVersions"},
+		"maxResults":    {"100"},
+		"nextPageToken": {hostile},
+	}
+	if !reflect.DeepEqual(requests[1].Query, want) {
+		t.Errorf("follow-up query = %v, want %v", requests[1].Query, want)
+	}
+	if got := requests[1].Query["jql"]; len(got) != 1 || got[0] != requests[0].Query.Get("jql") {
+		t.Errorf("follow-up jql = %q, want exactly the original %q", got, requests[0].Query.Get("jql"))
+	}
+}
+
 // A page ends the batch when isLast is true OR it has no nextPageToken.
 func TestIssues_PageEndConditions(t *testing.T) {
 	for name, body := range map[string]string{
