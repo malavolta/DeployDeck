@@ -13,7 +13,7 @@ This is the first time DeployDeck handles a credential.
 ### In Scope
 - An optional `jira:` section in `deploydeck.yaml` (`server`, `project`), validated only when present. No credential ever goes in the file.
 - A credential-store boundary (`internal/secret`) over the operating system's store: macOS Keychain, Windows Credential Manager, Linux Secret Service.
-- Credential resolution (`internal/jira`): `DEPLOYDECK_JIRA_EMAIL` + `DEPLOYDECK_JIRA_TOKEN` first, then the store entry of the configured server.
+- Credential resolution (`internal/jira`): `DEPLOYDECK_JIRA_HOST` + `DEPLOYDECK_JIRA_EMAIL` + `DEPLOYDECK_JIRA_TOKEN` first (used only when the host equals the configured server's), then the store entry of the configured server.
 - A hardened Jira Cloud REST v3 client with exactly two calls: identity (`/rest/api/3/myself`) and project visibility (`/rest/api/3/project/<key>`).
 - `deploydeck jira login [--email <e>] [--token-stdin]`, `deploydeck jira logout`, `deploydeck jira status`.
 - A non-blocking `Jira` check in `deploydeck doctor`.
@@ -63,7 +63,7 @@ Three small packages with one job each, composed in `cmd/deploydeck`:
 |------|------------|------------|
 | The token leaks through output, an error or a log | Med | Redacting types, token-free errors, a redactor in the commands, and a leak assertion on every command path in the tests |
 | A check reports "authenticated" when Jira rejects the credentials | Med | Identity is always checked with `/myself`; `JIRA_API_TOKEN` is not read |
-| No credential store on the machine (headless Linux, CI) | Med | `login` fails with a hint; the two environment variables are the supported alternative |
+| No credential store on the machine (headless Linux, CI) | Med | `login` fails with a hint; the three environment variables are the supported alternative |
 | Two new dependencies | Low | `go-keyring` is the library the GitHub CLI uses; `golang.org/x/term` is maintained by the Go team |
 | The doctor check slows `doctor` down when Jira is unreachable | Low | 15-second client timeout; the check never blocks the result |
 

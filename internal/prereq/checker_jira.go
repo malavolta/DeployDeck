@@ -38,9 +38,12 @@ func (c *Checker) CheckJira(ctx context.Context) (PrereqCheck, error) {
 		return jiraResult(StatusOK, "Jira check skipped (no Jira client configured)"), nil
 	}
 
+	// A connector error means the credentials could not be resolved (a
+	// half-set or host-mismatched environment, an unreadable stored entry):
+	// nothing was sent, so it is not reported as an unreachable Jira.
 	session, source, err := c.Jira(cfg)
 	if err != nil {
-		return jiraUnreachable(err), nil
+		return jiraResult(StatusWarning, fmt.Sprintf("Jira credentials problem: %v", err)), nil
 	}
 	if session == nil {
 		return jiraResult(StatusWarning, "no Jira credentials; run: deploydeck jira login"), nil

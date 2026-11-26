@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -130,6 +131,27 @@ func (s failingStore) Set(_, _, value string) error {
 }
 func (failingStore) Delete(string, string) error { return errors.New("no credential store available") }
 
+// plainJSONEchoStore refuses every write with an error that re-encodes the
+// token of the value it was given the way a backend with HTML escaping
+// turned off would (`&` and `<` verbatim, `"` and `\` escaped), followed by
+// the base64 of e-mail:token.
+type plainJSONEchoStore struct{}
+
+func (plainJSONEchoStore) Get(string, string) (string, error) { return "", secret.ErrNotFound }
+func (plainJSONEchoStore) Set(_, _, value string) error {
+	var entry struct{ Email, Token string }
+	if err := json.Unmarshal([]byte(value), &entry); err != nil {
+		return errors.New("unexpected value")
+	}
+	var plain bytes.Buffer
+	enc := json.NewEncoder(&plain)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(entry.Token)
+	basic := base64.StdEncoding.EncodeToString([]byte(entry.Email + ":" + entry.Token))
+	return fmt.Errorf("backend refused %s %s", strings.TrimSpace(plain.String()), basic)
+}
+func (plainJSONEchoStore) Delete(string, string) error { return secret.ErrNotFound }
+
 // jiraRun is one execution of a jira command core with fully fake
 // collaborators.
 type jiraRun struct {
@@ -141,6 +163,9 @@ type jiraRun struct {
 	isTTY   bool
 	secret  string
 	prompts []string
+	// lastIn is the standard-input reader handed to the last command, so a
+	// test can prove how much of it was consumed.
+	lastIn *strings.Reader
 
 	stdout, stderr bytes.Buffer
 }
@@ -156,12 +181,21 @@ func newJiraRun(t *testing.T, project string) *jiraRun {
 	}
 }
 
+// setEnvCredentials sets the three environment variables of S4, bound to
+// the fake server's host.
+func (r *jiraRun) setEnvCredentials(email, token string) {
+	r.env[jira.EnvHost] = r.fake.host()
+	r.env[jira.EnvEmail] = email
+	r.env[jira.EnvToken] = token
+}
+
 func (r *jiraRun) deps() jiraDeps {
+	r.lastIn = strings.NewReader(r.in)
 	return jiraDeps{
 		Store:      r.store,
 		Getenv:     func(key string) string { return r.env[key] },
 		HTTPClient: r.fake.srv.Client(),
-		In:         strings.NewReader(r.in),
+		In:         r.lastIn,
 		IsTerminal: func() bool { return r.isTTY },
 		ReadSecret: func(prompt string) (string, error) {
 			r.prompts = append(r.prompts, prompt)
@@ -458,8 +492,7 @@ func TestJiraLogin_UsesTypedCredentials_NotStoreNorEnvironment(t *testing.T) {
 	if err := jira.Save(r.fake.host(), r.store, "anterior@example.com", "old-token-value"); err != nil {
 		t.Fatalf("seeding: %v", err)
 	}
-	r.env[jira.EnvEmail] = "entorno@example.com"
-	r.env[jira.EnvToken] = "env-token-value"
+	r.setEnvCredentials("entorno@example.com", "env-token-value")
 
 	if err := r.stdinLogin(t); err != nil {
 		t.Fatalf("login: %v", err)
@@ -481,7 +514,7 @@ func TestJiraLogin_StoreFails_ErrorHintAndNoSuccessLine(t *testing.T) {
 
 	wantErr(t, err, "jira login: saving the token: no credential store available")
 	wantText(t, "stderr", r.stderr.String(),
-		"Sin almacén de credenciales disponible: usar DEPLOYDECK_JIRA_EMAIL y DEPLOYDECK_JIRA_TOKEN.\n")
+		"Sin almacén de credenciales disponible: usar DEPLOYDECK_JIRA_HOST, DEPLOYDECK_JIRA_EMAIL y DEPLOYDECK_JIRA_TOKEN.\n")
 	wantText(t, "stdout", r.stdout.String(), "")
 }
 
@@ -568,6 +601,202 @@ func TestJiraLogin_NoLeak_HostileCollaborators(t *testing.T) {
 	})
 }
 
+// S6: with --token-stdin at a terminal the token is read with echo off,
+// through the hidden reader, and the echoing line reader is left untouched.
+func TestJiraLogin_TokenStdin_AtATerminal_ReadsHidden(t *testing.T) {
+	r := newJiraRun(t, jiraTestProject)
+	r.isTTY = true
+	r.in = "must-not-be-read\n"
+	r.secret = "  " + jiraTestToken + " \n"
+
+	if err := r.login(t, jiraLoginOptions{Email: jiraTestEmail, EmailSet: true, TokenStdin: true}); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+
+	if len(r.prompts) != 1 || r.prompts[0] != "Token (no se muestra al pegar): " {
+		t.Fatalf("the token must be read through the hidden reader once, prompts = %q", r.prompts)
+	}
+	if r.lastIn.Len() != len(r.in) {
+		t.Fatalf("the echoing reader was consumed: %d of %d bytes left", r.lastIn.Len(), len(r.in))
+	}
+	wantText(t, "stderr", r.stderr.String(), "")
+	wantText(t, "stdout", r.stdout.String(), loginSuccessOutput(r.fake.srv.URL, true))
+	value, _ := r.storedEntry()
+	wantText(t, "stored entry", value, storedJSON)
+}
+
+// S6: a failed login leaves a previous entry byte-identical.
+func TestJiraLogin_Failure_KeepsPreviousEntry(t *testing.T) {
+	const prev = `{"email":"old@example.com","token":"OLDTOKEN"}`
+	for name, set := range map[string]func(*jiraFake){
+		"401":        func(f *jiraFake) { f.myselfStatus = 401 },
+		"500":        func(f *jiraFake) { f.myselfStatus = 500 },
+		"302":        func(f *jiraFake) { f.myselfStatus = 302 },
+		"project404": func(f *jiraFake) { f.projectStatus = 404 },
+		"project500": func(f *jiraFake) { f.projectStatus = 500 },
+		"malformed":  func(f *jiraFake) { f.echo = "raw" },
+	} {
+		r := newJiraRun(t, jiraTestProject)
+		_ = r.store.Set("deploydeck-jira", r.fake.host(), prev)
+		set(r.fake)
+		if err := r.stdinLogin(t); err == nil {
+			t.Fatalf("%s: expected an error", name)
+		}
+		if got, _ := r.storedEntry(); got != prev {
+			t.Fatalf("%s: previous entry changed", name)
+		}
+		wantText(t, "stdout", r.stdout.String(), "")
+	}
+}
+
+// A store whose error quotes the JSON value it was given shows the token in
+// its JSON-ESCAPED form, which differs from the raw token as soon as it has
+// a character JSON escapes. Both encodings of that form are covered: the
+// default one (HTML-safe, what jira.Save produces) and the plain one.
+func TestJiraLogin_NoLeak_StoreErrorQuotesJSONEscapedToken(t *testing.T) {
+	const token = `AT&T<x>"q"\end`
+
+	for name, tc := range map[string]struct {
+		store   secret.Store
+		escaped string
+		want    string
+	}{
+		"html-safe JSON": {
+			store:   failingStore{echoValue: true},
+			escaped: `AT\u0026T\u003cx\u003e\"q\"\\end`,
+			want:    `jira login: saving the token: backend refused {"email":"usuario@example.com","token":"[redacted]"}`,
+		},
+		"plain JSON": {
+			store:   plainJSONEchoStore{},
+			escaped: `AT&T<x>\"q\"\\end`,
+			want:    `jira login: saving the token: backend refused "[redacted]" [redacted]`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newJiraRun(t, jiraTestProject)
+			r.store = tc.store
+			r.in = token + "\n"
+
+			err := runJiraLogin(context.Background(), &r.stdout, &r.stderr, r.dir, r.deps(),
+				jiraLoginOptions{Email: jiraTestEmail, EmailSet: true, TokenStdin: true})
+
+			wantErr(t, err, tc.want)
+			basic := base64.StdEncoding.EncodeToString([]byte(jiraTestEmail + ":" + token))
+			for where, text := range map[string]string{
+				"error":     err.Error(),
+				"error %#v": fmt.Sprintf("%#v", err),
+				"stdout":    r.stdout.String(),
+				"stderr":    r.stderr.String(),
+			} {
+				for _, form := range []string{token, tc.escaped, basic} {
+					if strings.Contains(text, form) {
+						t.Errorf("%s contains the token (as %q):\n%s", where, form, text)
+					}
+				}
+			}
+			wantText(t, "stdout", r.stdout.String(), "")
+		})
+	}
+}
+
+// The redactor covers every form a secret takes inside a JSON string, also
+// for a token that ends in a character JSON escapes.
+func TestJiraRedactor_JSONEscapedForms(t *testing.T) {
+	const email = "usuario@example.com"
+
+	for _, token := range []string{`plain-token`, `ends-with-quote"`, `a\b`, `<&>`, "tab\there"} {
+		redact := newJiraRedactor(email, token)
+		quoted, err := json.Marshal(map[string]string{"email": email, "token": token})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got := redact.text("backend refused " + string(quoted) + " and " + token)
+
+		wantText(t, "redacted text for "+token, got, `backend refused {"email":"usuario@example.com","token":"[redacted]"} and [redacted]`)
+	}
+
+	// No token, nothing to redact: text passes through unchanged.
+	wantText(t, "empty token", newJiraRedactor(email, "").text(`{"token":""}`), `{"token":""}`)
+}
+
+// S5b: the three commands validate the jira section right after loading the
+// config: nothing is asked, requested or stored with an invalid one.
+func TestJiraCommands_RejectInvalidJiraConfig(t *testing.T) {
+	for _, tc := range []struct{ suffix, project, want string }{
+		{"/evil/path?x=1", "OTACUPYR", "must be an https URL with a host and no path, query or credentials"},
+		{"", "otacupyr", `config: jira.project "otacupyr" must look like a Jira project key (for example OTACUPYR)`},
+		{"", `".."`, `config: jira.project ".." must look like a Jira project key (for example OTACUPYR)`},
+	} {
+		r := newJiraRun(t, "")
+		body := "runs:\n  keepLast: 5\njira:\n  server: " + r.fake.srv.URL + tc.suffix + "\n  project: " + tc.project + "\n"
+		if err := os.WriteFile(filepath.Join(r.dir, "deploydeck.yaml"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := r.stdinLogin(t)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("login with %q/%q: err = %v, want it to contain %q", tc.suffix, tc.project, err, tc.want)
+		}
+		if !strings.HasPrefix(err.Error(), "jira login: config: jira.") {
+			t.Fatalf("login with %q/%q: err = %v, want the command prefix", tc.suffix, tc.project, err)
+		}
+		r.wantStoreEmpty(t)
+		if len(r.fake.requested()) != 0 {
+			t.Fatalf("no request may be sent with an invalid config, got %v", r.fake.requested())
+		}
+		wantText(t, "login stdout", r.stdout.String(), "")
+		wantText(t, "login stderr", r.stderr.String(), "")
+
+		// An interactive login is refused before any prompt.
+		r.isTTY, r.in, r.secret = true, jiraTestEmail+"\n", jiraTestToken
+		err = r.login(t, jiraLoginOptions{})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("interactive login with %q/%q: err = %v, want it to contain %q", tc.suffix, tc.project, err, tc.want)
+		}
+		if len(r.prompts) != 0 || r.stderr.Len() != 0 || r.lastIn.Len() != len(r.in) {
+			t.Fatalf("interactive login with %q/%q prompted or read input before validating", tc.suffix, tc.project)
+		}
+
+		// status: usable credentials are stored, yet nothing is resolved or sent.
+		if err := jira.Save(r.fake.host(), r.store, jiraTestEmail, jiraTestToken); err != nil {
+			t.Fatalf("seeding: %v", err)
+		}
+		err = r.status(t)
+		if err == nil || !strings.HasPrefix(err.Error(), "jira status: config: jira.") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("status with %q/%q: err = %v, want it to contain %q", tc.suffix, tc.project, err, tc.want)
+		}
+		wantText(t, "status stdout", r.stdout.String(), "")
+		if len(r.fake.requested()) != 0 {
+			t.Fatalf("status sent %v with an invalid config", r.fake.requested())
+		}
+
+		// logout: the entry is left alone.
+		err = runJiraLogout(&r.stdout, r.dir, r.deps())
+		if err == nil || !strings.HasPrefix(err.Error(), "jira logout: config: jira.") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("logout with %q/%q: err = %v, want it to contain %q", tc.suffix, tc.project, err, tc.want)
+		}
+		wantText(t, "logout stdout", r.stdout.String(), "")
+		if got, _ := r.storedEntry(); got != storedJSON {
+			t.Fatalf("logout with an invalid config changed the stored entry")
+		}
+	}
+}
+
+// S5b: a section with only `project` is invalid (S2), and says so with the
+// S2 text instead of the "not configured" one.
+func TestJiraCommands_ProjectWithoutServer(t *testing.T) {
+	r := newJiraRun(t, "")
+	body := "runs:\n  keepLast: 5\njira:\n  project: OTACUPYR\n"
+	if err := os.WriteFile(filepath.Join(r.dir, "deploydeck.yaml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wantErr(t, r.stdinLogin(t), "jira login: config: jira.server is required when jira is configured")
+	wantErr(t, r.status(t), "jira status: config: jira.server is required when jira is configured")
+	wantErr(t, runJiraLogout(&r.stdout, r.dir, r.deps()), "jira logout: config: jira.server is required when jira is configured")
+	wantText(t, "stdout", r.stdout.String(), "")
+}
+
 // --- logout (S7) -------------------------------------------------------------
 
 func TestJiraLogout_EntryPresent_DeletesIt(t *testing.T) {
@@ -644,8 +873,7 @@ func TestJiraStatus_EnvironmentSource_WinsOverStore(t *testing.T) {
 	if err := jira.Save(r.fake.host(), r.store, "anterior@example.com", "old-token-value"); err != nil {
 		t.Fatalf("seeding: %v", err)
 	}
-	r.env[jira.EnvEmail] = jiraTestEmail
-	r.env[jira.EnvToken] = jiraTestToken
+	r.setEnvCredentials(jiraTestEmail, jiraTestToken)
 
 	if err := r.status(t); err != nil {
 		t.Fatalf("status: %v", err)
@@ -707,17 +935,75 @@ func TestJiraStatus_ProjectNotVisible(t *testing.T) {
 			"✗ Proyecto OTACUPYR no visible\n")
 }
 
-func TestJiraStatus_OnlyOneEnvironmentVariable(t *testing.T) {
-	for _, key := range []string{jira.EnvEmail, jira.EnvToken} {
-		t.Run(key, func(t *testing.T) {
+func TestJiraStatus_PartialEnvironment(t *testing.T) {
+	const want = "jira status: jira: set DEPLOYDECK_JIRA_HOST, DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN together, or none"
+
+	for name, keys := range map[string][]string{
+		"only host":       {jira.EnvHost},
+		"only email":      {jira.EnvEmail},
+		"only token":      {jira.EnvToken},
+		"email and token": {jira.EnvEmail, jira.EnvToken},
+		"host and token":  {jira.EnvHost, jira.EnvToken},
+		"host and email":  {jira.EnvHost, jira.EnvEmail},
+	} {
+		t.Run(name, func(t *testing.T) {
 			r := newJiraRun(t, jiraTestProject)
-			r.env[key] = jiraTestToken // the worst case: the lone value is the token
+			// A usable stored entry must not rescue a half-set environment.
+			if err := jira.Save(r.fake.host(), r.store, jiraTestEmail, jiraTestToken); err != nil {
+				t.Fatalf("seeding: %v", err)
+			}
+			for _, key := range keys {
+				r.env[key] = jiraTestToken // the worst case: every value set is the token
+			}
 
 			err := r.status(t)
 
-			wantErr(t, err, "jira status: jira: set both DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN, or neither")
+			wantErr(t, err, want)
 			wantText(t, "stdout", r.stdout.String(), "")
+			if got := r.fake.requested(); len(got) != 0 {
+				t.Fatalf("no request may be sent with a half-set environment, got %v", got)
+			}
 		})
+	}
+}
+
+// S4: environment credentials bound to another host are never sent, neither
+// to the configured server nor anywhere else.
+func TestJiraStatus_EnvironmentHostMismatch_SendsNothing(t *testing.T) {
+	r := newJiraRun(t, jiraTestProject)
+	if err := jira.Save(r.fake.host(), r.store, "anterior@example.com", "old-token-value"); err != nil {
+		t.Fatalf("seeding: %v", err)
+	}
+	r.setEnvCredentials(jiraTestEmail, jiraTestToken)
+	r.env[jira.EnvHost] = "giss.atlassian.net"
+
+	err := r.status(t)
+
+	wantErr(t, err, `jira status: jira: DEPLOYDECK_JIRA_HOST is "giss.atlassian.net" but jira.server is "`+r.fake.host()+`"; refusing to send the credentials`)
+	if strings.Contains(err.Error(), jiraTestEmail) {
+		t.Fatalf("the error names the e-mail: %v", err)
+	}
+	wantText(t, "stdout", r.stdout.String(), "")
+	if got := r.fake.requested(); len(got) != 0 {
+		t.Fatalf("no request may be sent when the host differs, got %v", got)
+	}
+}
+
+// S5/S8: status never asks for the project, nor prints a check mark, when identity failed.
+func TestJiraStatus_IdentityFailure_NeverChecksProject(t *testing.T) {
+	for _, st := range []int{401, 403, 404, 500, 302, 204} {
+		r := newJiraRun(t, jiraTestProject)
+		r.setEnvCredentials(jiraTestEmail, jiraTestToken)
+		r.fake.myselfStatus = st
+		if err := r.status(t); err == nil {
+			t.Fatalf("%d: expected an error", st)
+		}
+		if got := r.fake.requested(); len(got) != 1 || got[0] != "/rest/api/3/myself" {
+			t.Fatalf("%d: requests = %v", st, got)
+		}
+		if strings.Contains(r.stdout.String(), "✔") {
+			t.Fatalf("%d: stdout claims success:\n%s", st, r.stdout.String())
+		}
 	}
 }
 
@@ -735,7 +1021,7 @@ func TestJiraStatus_UnexpectedStatusAndHostileEcho_NoLeak(t *testing.T) {
 	t.Run("unexpected status", func(t *testing.T) {
 		r := newJiraRun(t, jiraTestProject)
 		r.fake.myselfStatus = http.StatusServiceUnavailable
-		r.env[jira.EnvEmail], r.env[jira.EnvToken] = jiraTestEmail, jiraTestToken
+		r.setEnvCredentials(jiraTestEmail, jiraTestToken)
 
 		wantErr(t, r.status(t), "jira status: jira: unexpected status 503 from /rest/api/3/myself")
 	})
@@ -743,7 +1029,7 @@ func TestJiraStatus_UnexpectedStatusAndHostileEcho_NoLeak(t *testing.T) {
 	t.Run("server echoes Authorization as the display name", func(t *testing.T) {
 		r := newJiraRun(t, jiraTestProject)
 		r.fake.echo = "name"
-		r.env[jira.EnvEmail], r.env[jira.EnvToken] = jiraTestEmail, jiraTestToken
+		r.setEnvCredentials(jiraTestEmail, jiraTestToken)
 
 		if err := r.status(t); err != nil {
 			t.Fatalf("status: %v", err)
@@ -756,7 +1042,7 @@ func TestJiraStatus_UnexpectedStatusAndHostileEcho_NoLeak(t *testing.T) {
 	t.Run("server echoes Authorization as the raw body", func(t *testing.T) {
 		r := newJiraRun(t, jiraTestProject)
 		r.fake.echo = "raw"
-		r.env[jira.EnvEmail], r.env[jira.EnvToken] = jiraTestEmail, jiraTestToken
+		r.setEnvCredentials(jiraTestEmail, jiraTestToken)
 
 		wantErr(t, r.status(t), "jira status: jira: malformed response from /rest/api/3/myself")
 	})
@@ -984,6 +1270,27 @@ func TestComposeJiraConnect_BacksTheDoctorCheck(t *testing.T) {
 		t.Fatalf("with stored credentials: %+v", check)
 	}
 	assertNoLeak(t, check.Detail, check.FixCommand, nil)
+
+	// S4 + S9: ambient credentials bound to another host are not sent; the
+	// doctor reports them as a credentials problem, not as an unreachable Jira.
+	r.setEnvCredentials(jiraTestEmail, jiraTestToken)
+	r.env[jira.EnvHost] = "giss.atlassian.net"
+	before := len(r.fake.requested())
+	check, err = checker.CheckJira(context.Background())
+	if err != nil {
+		t.Fatalf("CheckJira: %v", err)
+	}
+	wantDetail := `Jira credentials problem: jira: DEPLOYDECK_JIRA_HOST is "giss.atlassian.net" but jira.server is "` + r.fake.host() + `"; refusing to send the credentials`
+	if check.Status != prereq.StatusWarning || check.Detail != wantDetail {
+		t.Fatalf("with credentials for another host: %+v", check)
+	}
+	if got := len(r.fake.requested()); got != before {
+		t.Fatalf("the doctor check sent %d request(s) with credentials bound to another host", got-before)
+	}
+	assertNoLeak(t, check.Detail, check.FixCommand, nil)
+	if strings.Contains(check.Detail, jiraTestEmail) {
+		t.Fatalf("the detail names the e-mail: %s", check.Detail)
+	}
 }
 
 // TestDefaultChecker_JiraWiredOnlyWhenConfigured mirrors the AI wiring

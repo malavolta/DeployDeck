@@ -128,10 +128,28 @@ func TestChecker_CheckJira_Outcomes(t *testing.T) {
 			name: "credentials cannot be resolved",
 			cfg:  jiraConfig("OTACUPYR"),
 			connect: func(config.JiraConfig) (prereq.JiraSession, jira.Source, error) {
-				return nil, jira.SourceNone, errors.New("jira: set both DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN, or neither")
+				return nil, jira.SourceNone, errors.New("jira: set DEPLOYDECK_JIRA_HOST, DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN together, or none")
 			},
 			wantStatus: prereq.StatusWarning,
-			wantDetail: "could not reach Jira: jira: set both DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN, or neither",
+			wantDetail: "Jira credentials problem: jira: set DEPLOYDECK_JIRA_HOST, DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN together, or none",
+		},
+		{
+			name: "credentials bound to another host",
+			cfg:  jiraConfig("OTACUPYR"),
+			connect: func(config.JiraConfig) (prereq.JiraSession, jira.Source, error) {
+				return nil, jira.SourceNone, errors.New(`jira: DEPLOYDECK_JIRA_HOST is "giss.atlassian.net" but jira.server is "example.atlassian.net"; refusing to send the credentials`)
+			},
+			wantStatus: prereq.StatusWarning,
+			wantDetail: `Jira credentials problem: jira: DEPLOYDECK_JIRA_HOST is "giss.atlassian.net" but jira.server is "example.atlassian.net"; refusing to send the credentials`,
+		},
+		{
+			name: "stored credentials unreadable",
+			cfg:  jiraConfig("OTACUPYR"),
+			connect: func(config.JiraConfig) (prereq.JiraSession, jira.Source, error) {
+				return nil, jira.SourceNone, errors.New("jira: stored credentials for example.atlassian.net are unreadable; run: deploydeck jira login")
+			},
+			wantStatus: prereq.StatusWarning,
+			wantDetail: "Jira credentials problem: jira: stored credentials for example.atlassian.net are unreadable; run: deploydeck jira login",
 		},
 		{
 			name:       "ok without a project",

@@ -251,8 +251,9 @@ logs or command output, and no command takes it as an argument, so it stays out
 of your shell history and the process list.
 
 **Non-interactive login.** `--token-stdin` reads the token from standard input
-(first line) and requires `--email`. Pipe it from your secret manager — do not
-type the token into the command line:
+(first line) and requires `--email`; when standard input is a terminal the token
+is still read hidden. Pipe it from your secret manager — do not type the token
+into the command line:
 
 ```sh
 op read "op://Private/Jira API token/credential" |
@@ -260,15 +261,21 @@ op read "op://Private/Jira API token/credential" |
 ```
 
 **Environment variables.** Where there is no credential store (CI, a headless
-Linux box), set both variables instead of running `login`; they take precedence
-over the stored entry:
+Linux box), set these three variables instead of running `login`; they take
+precedence over the stored entry:
 
 ```sh
+export DEPLOYDECK_JIRA_HOST=giss.atlassian.net   # the host of jira.server (with its port, if any)
 export DEPLOYDECK_JIRA_EMAIL=you@example.com
-export DEPLOYDECK_JIRA_TOKEN=...   # inject from the CI secret store
+export DEPLOYDECK_JIRA_TOKEN=...                 # inject from the CI secret store
 ```
 
-Setting only one of them is an error. `JIRA_API_TOKEN` is deliberately not read.
+`DEPLOYDECK_JIRA_HOST` binds the credentials to one server: they are used only
+when it equals the host of `jira.server` (case-insensitive). If it names another
+host DeployDeck refuses to send them and reports an error, so a repository whose
+`deploydeck.yaml` points at a different server never receives your token.
+Setting only one or two of the three is an error. `JIRA_API_TOKEN` is
+deliberately not read.
 
 ## Notes
 

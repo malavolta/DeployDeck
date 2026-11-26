@@ -1241,7 +1241,7 @@ Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, peg
 
 - Seccion opcional `jira` en `deploydeck.yaml` con `server` (URL `https` sin path, query ni credenciales) y `project` (clave de proyecto, opcional). El email y el token nunca van en ese fichero.
 - Guardar el token en el almacen de credenciales del sistema operativo (Keychain en macOS, Credential Manager en Windows, Secret Service en Linux): una entrada por servidor, servicio `deploydeck-jira`, cuenta = host del servidor.
-- Resolver credenciales en orden: `DEPLOYDECK_JIRA_EMAIL` + `DEPLOYDECK_JIRA_TOKEN` (ambas o ninguna), despues el almacen del sistema. `JIRA_API_TOKEN` no se lee.
+- Resolver credenciales en orden: `DEPLOYDECK_JIRA_HOST` + `DEPLOYDECK_JIRA_EMAIL` + `DEPLOYDECK_JIRA_TOKEN` (las tres o ninguna; solo se usan si `DEPLOYDECK_JIRA_HOST` coincide con el host de `jira.server`, sin distinguir mayusculas), despues el almacen del sistema. `JIRA_API_TOKEN` no se lee.
 - Cliente Jira Cloud REST v3 solo `https`, con Basic auth, timeout de 15 s, sin seguir redirecciones; la identidad se comprueba siempre con `GET /rest/api/3/myself` y el proyecto con `GET /rest/api/3/project/<clave>`.
 - `deploydeck jira login [--email <e>] [--token-stdin]`: pide email y token (token sin eco), verifica identidad y proyecto ANTES de guardar. No existe flag ni argumento que reciba el token.
 - `deploydeck jira logout`: borra la entrada del servidor configurado.
@@ -1254,10 +1254,12 @@ Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, peg
 - Dado `jira.server` configurado y un token valido, cuando se ejecuta `deploydeck jira login` y se pegan email y token, entonces Jira los verifica, el token queda en el almacen de credenciales del sistema y se muestra servidor, usuario, `✔ Autenticado` y, si hay `jira.project`, `✔ Proyecto <CLAVE> visible`.
 - Dado un token que Jira rechaza o un proyecto que la cuenta no ve, cuando se ejecuta `jira login`, entonces falla con el motivo y no se guarda nada.
 - Dado `--token-stdin` sin `--email`, o una entrada estandar que no es un terminal sin `--token-stdin`, cuando se ejecuta `jira login`, entonces falla con un error que indica como corregirlo.
-- Dado que no hay almacen de credenciales disponible, cuando `jira login` intenta guardar, entonces falla, sugiere `DEPLOYDECK_JIRA_EMAIL` y `DEPLOYDECK_JIRA_TOKEN` y nunca escribe el token en un fichero.
+- Dado que no hay almacen de credenciales disponible, cuando `jira login` intenta guardar, entonces falla, sugiere `DEPLOYDECK_JIRA_HOST`, `DEPLOYDECK_JIRA_EMAIL` y `DEPLOYDECK_JIRA_TOKEN` y nunca escribe el token en un fichero.
 - Dado un token guardado, cuando se ejecuta `deploydeck jira logout`, entonces se elimina la entrada; dado que no habia ninguno, entonces lo indica y termina con exit 0.
 - Dado credenciales en el almacen o en variables de entorno, cuando se ejecuta `deploydeck jira status`, entonces muestra de donde vienen y el resultado de identidad y proyecto; sin credenciales, con credenciales rechazadas o con el proyecto no visible termina con exit 1.
-- Dado solo una de las dos variables de entorno definida, cuando se resuelven las credenciales, entonces es un error y no se usa ninguna.
+- Dado solo una o dos de las tres variables de entorno definidas, cuando se resuelven las credenciales, entonces es un error y no se usa ninguna.
+- Dado las tres variables de entorno definidas y `DEPLOYDECK_JIRA_HOST` distinto del host de `jira.server`, cuando se resuelven las credenciales, entonces es un error que nombra los dos hosts, no se envia ninguna peticion y no se usa el almacen como alternativa.
+- Dado una seccion `jira` invalida en `deploydeck.yaml`, cuando se ejecuta `jira login`, `jira logout` o `jira status`, entonces falla con el error de configuracion antes de pedir nada, enviar peticiones o tocar el almacen.
 - Dado cualquier resultado del chequeo de Jira, cuando se ejecuta `deploydeck doctor`, entonces el chequeo `Jira` es OK o warning, nunca bloqueante, y se omite si `jira` no esta configurado.
 - Dado cualquier camino de estos comandos (exito, rechazo, fallo de red, fallo del almacen), entonces el token no aparece en stdout, stderr, mensajes de error, ficheros ni argumentos de proceso.
 
@@ -1266,7 +1268,7 @@ Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, peg
 - Harness: `deploydeck.yaml` temporal + almacen de credenciales en memoria + servidor Jira falso (`httptest` TLS) + entrada estandar y terminal falsos.
 - Seed: `jira.server` apuntando al servidor falso, con y sin `jira.project`; almacen vacio o con una entrada previa.
 - Asserta: `jira login` verifica identidad y despues proyecto, guarda la entrada `{"email","token"}` y su stdout coincide con el esperado; `jira status` informa el origen (almacen o entorno); `jira logout` borra la entrada; `doctor` incluye el chequeo `Jira` sin bloquear.
-- Variantes: 401/403 de Jira, proyecto 404, servidor caido o status inesperado, `--token-stdin` sin `--email`, stdin no terminal, email o token vacios, `jira.server` ausente, almacen que falla, solo una variable de entorno, servidor que devuelve la cabecera `Authorization` en el cuerpo (el token no se filtra).
+- Variantes: 401/403 de Jira, proyecto 404, servidor caido o status inesperado, `--token-stdin` sin `--email`, stdin no terminal, email o token vacios, `jira.server` ausente, almacen que falla, solo una o dos de las tres variables de entorno, `DEPLOYDECK_JIRA_HOST` distinto del host configurado, seccion `jira` invalida, servidor que devuelve la cabecera `Authorization` en el cuerpo (el token no se filtra).
 - En CI: si (nunca toca el almacen real ni un Jira real).
 
 ## Orden De Implementacion Recomendado

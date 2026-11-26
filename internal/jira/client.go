@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"time"
 )
 
@@ -23,6 +24,12 @@ const (
 	myselfPath  = "/rest/api/3/myself"
 	projectPath = "/rest/api/3/project/"
 )
+
+// projectKeyPattern is the shape of a Jira project key, the same one the
+// config validation enforces (config: jira.project). The client checks it
+// again so that no caller can reshape the request path with a key. Go's `$`
+// (without the m flag) matches only at the very end of the text.
+var projectKeyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]+$`)
 
 // ErrUnauthorized means Jira rejected the credentials (401 or 403 from the
 // identity call).
@@ -100,8 +107,10 @@ func (c Client) Format(state fmt.State, _ rune) {
 }
 
 // Myself checks the credentials' identity with GET /rest/api/3/myself:
-// 200 is the authenticated account, 401 or 403 is ErrUnauthorized, anything
-// else is an error naming the status.
+// 200 with a non-empty accountId is the authenticated account, 401 or 403
+// is ErrUnauthorized, anything else is an error naming the status. A 200
+// without an accountId (`{}`, `null`, a login page) is a malformed response,
+// never an identity.
 func (c *Client) Myself(ctx context.Context) (User, error) {
 	status, body, err := c.get(ctx, myselfPath)
 	if err != nil {
@@ -120,7 +129,7 @@ func (c *Client) Myself(ctx context.Context) (User, error) {
 		AccountID   string `json:"accountId"`
 		DisplayName string `json:"displayName"`
 	}
-	if json.Unmarshal(body, &decoded) != nil {
+	if json.Unmarshal(body, &decoded) != nil || decoded.AccountID == "" {
 		// The decode error is dropped, never wrapped: it describes the
 		// response body, which a hostile server controls.
 		return User{}, fmt.Errorf("jira: malformed response from %s", myselfPath)
@@ -131,10 +140,12 @@ func (c *Client) Myself(ctx context.Context) (User, error) {
 
 // ProjectVisible reports whether the account can see project key, with
 // GET /rest/api/3/project/<key>: 200 is visible, 404 is not visible,
-// anything else is an error naming the status.
+// anything else is an error naming the status. A key that is not shaped
+// like a project key is refused with a fixed message (the key is not quoted)
+// and no request is sent.
 func (c *Client) ProjectVisible(ctx context.Context, key string) (bool, error) {
-	if key == "" {
-		return false, errors.New("jira: project key is required")
+	if !projectKeyPattern.MatchString(key) {
+		return false, errors.New("jira: invalid project key")
 	}
 	path := projectPath + url.PathEscape(key)
 
