@@ -7,6 +7,7 @@ import (
 	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/git"
 	"github.com/malavolta/DeployDeck/internal/github"
+	"github.com/malavolta/DeployDeck/internal/jira"
 	"github.com/malavolta/DeployDeck/internal/salesforce"
 )
 
@@ -85,4 +86,15 @@ type Checker struct {
 	// every existing checker test that never sets it — skips CheckAI
 	// entirely, reporting OK.
 	AI ai.Client
+
+	// Jira backs the informative, non-blocking Jira doctor check (jira-auth,
+	// HU-022, CheckJira). Given the configured `jira:` section it resolves
+	// the credentials and returns a session for them plus where they came
+	// from; a nil session with a nil error means "there are no credentials".
+	// It is injected (cmd/deploydeck wires credential resolution and the
+	// REST client) so this package never reaches the operating system's
+	// credential store itself, and it is only called when jira.server is
+	// configured. A nil Jira — every Checker built before this slice —
+	// skips CheckJira, reporting OK.
+	Jira func(cfg config.JiraConfig) (JiraSession, jira.Source, error)
 }
