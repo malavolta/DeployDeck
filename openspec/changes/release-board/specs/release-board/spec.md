@@ -135,6 +135,8 @@ The command SHALL fail with `release status: branches.production is not configur
 
 The base name of a source branch SHALL be the source with a trailing environment suffix removed, using the case-insensitive regex built from the environment names without their trailing digits: `[-_](INT|INTEG|UAT)[0-9]*([-_]?v?[0-9]+)*$`. For every `CANDIDATA` row, each of its merges into a `candidateRequires` branch inside the window SHALL be compared with its base: the base branch is the remote branch whose name equals the base name case-insensitively, and with merge commit `M` the comparison is `git cherry origin/<base> M^2 M^1`, where `+` lines are commits with no equivalent in the base. A row none of whose merges has a base branch SHALL be marked `sin rama base`. Otherwise totals SHALL be summed over the merges that have one, and any `+` SHALL mark the row `base ≠ UAT`. A git failure on one comparison SHALL mark the row `base no comparable` and SHALL NOT fail the command. The check SHALL never change the state.
 
+A promotion branch is a source branch that matches the configured `branchFormat` (for example `deploy/DEMO-2-to-UAT`). Its base name SHALL NOT be derived with the suffix rule: a promotion branch SHALL be left unchanged. Its base branch SHALL be looked up by ticket: the remote branches whose ticket equals the source's ticket and that are not promotion branches, that the suffix rule leaves unchanged, that do not match `release.branchPattern`, and that are neither an environment nor the production branch. Exactly one such branch SHALL be the base branch of that merge. None SHALL mean the merge has no base branch. More than one SHALL mark the row `base no comparable`.
+
 #### Scenario: Base name examples
 - GIVEN the environments `INT`, `INTEG`, `UAT`
 - WHEN the base names of `x-UAT`, `x-INT2`, `x-UAT-V2`, `x-UAT-2`, `x-V2-UAT`, `x-INTEG` and `x` are computed
@@ -155,6 +157,24 @@ The base name of a source branch SHALL be the source with a trailing environment
 - WHEN the board is printed
 - THEN that row ends with `⚠ base no comparable` and the command exits 0
 
+#### Scenario: Promotion branch is compared with the base branch of its ticket
+- GIVEN the default `branchFormat`, a candidate `DEMO-2` merged through `deploy/DEMO-2-to-INT` and `deploy/DEMO-2-to-UAT`, and the remote branches `DEMO-2-mi-cambio`, `deploy/DEMO-2-to-INT`, `deploy/DEMO-2-to-UAT`, `INT`, `UAT` and `main`
+- WHEN the board is printed
+- THEN the `RAMA` of the row is `DEMO-2-mi-cambio`
+- AND the comparison is `git cherry origin/DEMO-2-mi-cambio M^2 M^1`
+- AND with every commit equivalent the row carries no warning
+
+#### Scenario: Promotion branch with no base branch
+- GIVEN a candidate merged through `deploy/DEMO-2-to-UAT` and no other remote branch of `DEMO-2` without an environment suffix
+- WHEN the board is printed
+- THEN the `RAMA` of the row is `deploy/DEMO-2-to-UAT` and the row ends with `⚠ sin rama base`
+
+#### Scenario: Promotion branch with several possible base branches
+- GIVEN a candidate merged through `deploy/DEMO-2-to-UAT` and the remote branches `DEMO-2-a` and `DEMO-2-b`
+- WHEN the board is printed
+- THEN the `RAMA` of the row is `deploy/DEMO-2-to-UAT` and the row ends with `⚠ base no comparable`
+- AND no `git cherry` runs for that row
+
 ### Requirement: No-Ticket Rows
 
 A source branch with no ticket SHALL be shown apart, under `SIN TICKET`, keyed by its base branch name. Such a row SHALL show `MAIN` as merged when a production-reachable merge has the same base name, compared case-insensitively.
@@ -171,7 +191,7 @@ A source branch with no ticket SHALL be shown apart, under `SIN TICKET`, keyed b
 
 ### Requirement: Board Output
 
-The board SHALL print the header (`Tablero de release`, the window line, `Último fetch:`, and `Rama de release: <branch>` only with `--release`), a blank line, the sections, and the summary line. Columns SHALL be the environments, then `RELEASE` only when `--release` is given, then `MAIN`, with `✔` for merged and `·` for not. Sections SHALL appear in the order `CANDIDATAS`, `EN CURSO`, `EN RELEASE`, `SIN TICKET`, `EN MAIN`; empty sections SHALL be omitted; rows SHALL be sorted by key. `EN MAIN` SHALL collapse to `EN MAIN (<n>) — usar --all para listarlas` unless `--all` is given. `RAMA` SHALL be the base name of the row's most recent merge source. `Último fetch:` SHALL be the modification time of `FETCH_HEAD` as `2006-01-02 15:04` in local time, or `desconocido`. With no rows at all, the board SHALL print, after the header, the single line `No hay historias en la ventana.` and no summary.
+The board SHALL print the header (`Tablero de release`, the window line, `Último fetch:`, and `Rama de release: <branch>` only with `--release`), a blank line, the sections, and the summary line. Columns SHALL be the environments, then `RELEASE` only when `--release` is given, then `MAIN`, with `✔` for merged and `·` for not. Sections SHALL appear in the order `CANDIDATAS`, `EN CURSO`, `EN RELEASE`, `SIN TICKET`, `EN MAIN`; empty sections SHALL be omitted; rows SHALL be sorted by key. `EN MAIN` SHALL collapse to `EN MAIN (<n>) — usar --all para listarlas` unless `--all` is given. `RAMA` SHALL be the base name of the row's most recent merge source; when that source is a promotion branch (see "Base Check"), `RAMA` SHALL be its unique base branch in the remote's own spelling, or the source branch unchanged when there is none or several. `Último fetch:` SHALL be the modification time of `FETCH_HEAD` as `2006-01-02 15:04` in local time, or `desconocido`. With no rows at all, the board SHALL print, after the header, the single line `No hay historias en la ventana.` and no summary.
 
 The layout SHALL be exactly:
 

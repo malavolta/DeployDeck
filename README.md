@@ -269,6 +269,14 @@ CANDIDATA A RELEASE — NO ESTÁ EN MAIN
 what goes to the release. A candidate carries a warning when that branch is
 missing on the remote (`⚠ sin rama base`) or lacks commits that were merged into
 the required environment (`⚠ base ≠ UAT`); the warning never changes the state.
+DeployDeck's own promotion branches (the ones named after `branchFormat`, such
+as `deploy/PROJ-123-to-UAT`) do not carry their base in their name, so for them
+the base is the remote branch of the same ticket that is not a promotion
+branch, has no environment suffix, and is not a release, environment or
+production branch. With exactly one such branch, `RAMA` shows it and the check
+compares against it; with none, `RAMA` shows the promotion branch and the row
+may end with `⚠ sin rama base`; with several, the row ends with
+`⚠ base no comparable`.
 Merged branches with no ticket in their name are listed apart under
 `SIN TICKET`.
 

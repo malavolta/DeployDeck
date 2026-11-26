@@ -20,7 +20,7 @@ type row struct {
 // every ticket found in the release branch. Facts.EnvMerges are taken as
 // already inside the window.
 func Classify(facts Facts, opts Options) Board {
-	names := newNamer(opts.TicketPatterns, opts.Environments)
+	names := newNamer(opts)
 
 	// identify returns the grouping id of a source branch, its ticket and
 	// its base name. Tickets and base names live in separate id spaces.
@@ -101,7 +101,7 @@ func Classify(facts Facts, opts Options) Board {
 		if !found {
 			newest = newestOther[id]
 		}
-		story.Branch = names.base(newest.Branch)
+		story.Branch = names.displayBranch(newest.Branch, facts.RemoteBranches)
 
 		place := placeKey(r.ticket, r.key)
 		story.InProduction = inProduction[place]
