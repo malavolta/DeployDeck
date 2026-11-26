@@ -176,7 +176,16 @@ release:
 # DeployDeck runs the same. Credentials NEVER go in this file — see "Jira".
 jira:
   server: https://your-site.atlassian.net
+  # With a project, the release board also shows what Jira says of each story.
   project: PROJ
+  # Jira status names that mean "ready to release" and "released". Compared
+  # ignoring case and surrounding spaces. Optional: with neither list the
+  # board shows the Jira status but raises no disagreement warning.
+  readyStatuses: ["LISTO PARA LIBERAR"]
+  doneStatuses: ["COMPLETADO"]
+  # Glob over Jira version names that selects the release versions, for the
+  # board's "próxima release" line. Default: "Release *".
+  releaseVersionPattern: "Release *"
 ```
 
 `branches`, `sandboxes`, `ticketPatterns`, `branchFormat` and `delta` are
@@ -230,10 +239,11 @@ deploydeck --version
 `deploydeck release status` shows, per story, which environment branches it is
 merged into and whether it is a release candidate: merged into a required
 environment and not yet in production. It reads merge commits only, so it needs
-neither `gh` nor Jira.
+neither `gh` nor Jira; when Jira is configured it adds what Jira says next to
+what git says (see [Jira on the board](#jira-on-the-board)).
 
 ```sh
-deploydeck release status [TICKET] [--since <window>] [--release <branch>] [--all]
+deploydeck release status [TICKET] [--since <window>] [--release <branch>] [--all] [--no-jira]
 ```
 
 - `TICKET` prints the detail of one story instead of the board. It is
@@ -245,6 +255,8 @@ deploydeck release status [TICKET] [--since <window>] [--release <branch>] [--al
 - `--release <branch>` names the open release branch, without `origin/`. It
   adds a `RELEASE` column and the `EN RELEASE` section.
 - `--all` lists the stories already in production instead of only counting them.
+- `--no-jira` does not contact Jira: the board is printed from git alone, exactly
+  as when Jira is not configured.
 
 ```
 Tablero de release
@@ -295,21 +307,125 @@ are, so run `git fetch` first; `Último fetch` shows how old the data is. The
 columns, the release-branch glob, the candidate rule and the default window come
 from the optional [`release:` block](#configure).
 
+#### Jira on the board
+
+When `jira.server` and `jira.project` are set and credentials are available
+(`deploydeck jira login`, or the environment variables — see [Jira](#jira)),
+the board also shows the Jira status of each story, where Jira and git disagree,
+and the next release:
+
+```
+Tablero de release
+Ventana: desde 2026-10-23 (release anterior: Release/Octubre2026)
+Último fetch: 2026-11-26 12:55
+Jira: your-site.atlassian.net · próxima release: Release 2026-12-16 (2026-12-16, faltan 20 días)
+
+CANDIDATAS (2)
+  HISTORIA  INT  UAT  MAIN  JIRA                RAMA
+  PROJ-123  ✔    ✔    ·     EN PROGRESO         feature/PROJ-123  ⚠ sin rama base  ⚠ Jira no la da por lista
+  PROJ-124  ✔    ✔    ·     LISTO PARA LIBERAR  feature/PROJ-124
+
+EN CURSO (1)
+  HISTORIA  INT  UAT  MAIN  JIRA                RAMA
+  PROJ-130  ✔    ·    ·     LISTO PARA LIBERAR  feature/PROJ-130  falta UAT  ⚠ Jira la da por lista
+
+Resumen: 2 candidatas · 1 en curso · 0 en release · 0 sin ticket · 0 en main
+```
+
+- **The `JIRA` column** holds the story's Jira status, or `—` when there is no
+  data: a branch with no ticket, a ticket of another project, or an issue Jira
+  did not return (it does not exist, or your account cannot see it). Only keys
+  of `jira.project` are asked for.
+- **Disagreement warnings** follow the row's other notes. They compare the row's
+  state with `jira.readyStatuses` (R) and `jira.doneStatuses` (D); a rule applies
+  only when the lists it mentions are configured, and a row gets at most one
+  (`Jira la da por cerrada` wins):
+
+  | Row state | Condition on the Jira status | Warning |
+  |---|---|---|
+  | `CANDIDATA`, `EN RELEASE` | R configured, status not in R and not in D | `⚠ Jira no la da por lista` |
+  | `CANDIDATA`, `EN RELEASE`, `EN CURSO` | D configured, status in D | `⚠ Jira la da por cerrada` |
+  | `EN CURSO` | R configured, status in R | `⚠ Jira la da por lista` |
+  | `EN MAIN` | D configured, status not in D | `⚠ Jira sin cerrar` |
+
+  A warning never changes the state of a row, and the summary line is the same
+  with or without Jira.
+- **The next-release line** names the Jira host and the next release: among the
+  project's versions that are neither released nor archived and whose name
+  matches `jira.releaseVersionPattern`, the one with the earliest date that is
+  today or later. A version's date is its release date in Jira or, without one,
+  the first `YYYY-MM-DD` in its name. The line reads `(2026-12-16, es hoy)` on
+  the day, `faltan 1 día` the day before, shows only the name for a release
+  without a date, and only the host when there is no next release.
+- **The detail** of a ticket gains its summary, a `JIRA` line with the status and
+  the fix versions, and the same warning as a last line:
+
+  ```
+  $ deploydeck release status PROJ-123
+  PROJ-123 — Alta de expedientes
+     INT   MERGEADO  #926  2026-11-23  feature/PROJ-123-INT
+     UAT   MERGEADO  #927  2026-11-23  feature/PROJ-123-UAT
+     MAIN  NO ESTÁ
+     JIRA  EN PROGRESO · Release 2026-12-16
+  CANDIDATA A RELEASE — NO ESTÁ EN MAIN
+  ⚠ sin rama base
+  ⚠ Jira no la da por lista
+  ```
+
+**Jira is optional and never makes the board fail.** Without `jira.server` and
+`jira.project`, or with `--no-jira`, the output is exactly the board above this
+section and nothing is read from the credential store or sent anywhere. When
+Jira is configured but cannot be used, the board is printed as without Jira plus
+one line saying why, and the command still exits 0:
+
+```
+Jira: no disponible (sin credenciales; ejecutar: deploydeck jira login)
+Jira: no disponible (credenciales rechazadas; ejecutar: deploydeck jira login)
+Jira: no disponible (jira: unexpected status 500 from /rest/api/3/search/jql)
+```
+
+(The detail of a ticket prints no such line: it is then exactly the detail
+without Jira.) The one exception is a `jira:` block that is itself invalid: that
+is a configuration error and fails the command, as it does for the `jira`
+commands.
+
+Jira is only read — identity, the board's issues and the project's versions —
+and nothing read from it is written anywhere but the terminal. Summaries and
+status names are remote text: their control characters are removed before they
+are printed.
+
 ## Jira
 
-DeployDeck can hold credentials for a Jira Cloud site. Today they are used for
-one thing only: checking that Jira accepts them and that the configured project
-is visible (`deploydeck jira status`, and a non-blocking line in
-`deploydeck doctor`). No Jira data is read, shown or written yet.
+DeployDeck can hold credentials for a Jira Cloud site. They are used for two
+things: checking that Jira accepts them and that the configured project is
+visible (`deploydeck jira status`, and a non-blocking line in
+`deploydeck doctor`), and showing on the release board what Jira says of each
+story (see [Jira on the board](#jira-on-the-board)). Jira is only ever read:
+DeployDeck writes nothing to it.
 
 Point DeployDeck at the site in `deploydeck.yaml`. `server` must be an `https`
-URL with a host and nothing else; `project` is optional:
+URL with a host and nothing else; everything else is optional:
 
 ```yaml
 jira:
   server: https://your-site.atlassian.net
   project: PROJ
+  readyStatuses: ["LISTO PARA LIBERAR"]
+  doneStatuses: ["COMPLETADO"]
+  releaseVersionPattern: "Release *"
 ```
+
+| Key | Meaning |
+|-----|---------|
+| `project` | The Jira project key. Needed for the release board to read Jira. |
+| `readyStatuses` | Jira status names that mean "ready to release". |
+| `doneStatuses` | Jira status names that mean "released". |
+| `releaseVersionPattern` | Glob over Jira version names that selects the release versions. Default `Release *`. |
+
+Status names are compared ignoring case and surrounding spaces, and no entry of
+either list may be empty. The two lists only drive the board's disagreement
+warnings: with neither, the board still shows the Jira status. Setting any of
+these keys without `server` is rejected.
 
 Create a **classic API token** at
 <https://id.atlassian.com/manage-profile/security/api-tokens> ("Create API

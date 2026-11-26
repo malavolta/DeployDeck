@@ -1312,6 +1312,54 @@ Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, peg
 - Variantes: 401/403 de Jira, proyecto 404, servidor caido o status inesperado, `--token-stdin` sin `--email`, stdin no terminal, email o token vacios, `jira.server` ausente, almacen que falla, solo una o dos de las tres variables de entorno, `DEPLOYDECK_JIRA_HOST` distinto del host configurado, seccion `jira` invalida, servidor que devuelve la cabecera `Authorization` en el cuerpo (el token no se filtra).
 - En CI: si (nunca toca el almacen real ni un Jira real).
 
+## HU-023 - Estado de Jira en el tablero de release
+
+Prioridad: Media  
+Tipo: Operativa  
+Fase: Productizacion
+
+### Historia
+
+Como persona que prepara una release, quiero ver en el tablero de release el estado que Jira da a cada historia junto a lo que dice git, con un aviso donde no coinciden y la fecha de la proxima release, para detectar a tiempo las historias mergeadas que Jira no da por listas y las que Jira da por cerradas sin estar en produccion.
+
+### Tareas
+
+- Tres claves opcionales en la seccion `jira` de `deploydeck.yaml`: `readyStatuses` (estados de Jira que significan "lista para liberar"), `doneStatuses` (estados que significan "liberada") y `releaseVersionPattern` (glob sobre los nombres de version; por defecto `Release *`). Los estados se comparan sin distinguir mayusculas y sin espacios alrededor.
+- Cliente Jira de solo lectura: busqueda de issues con `GET /rest/api/3/search/jql` (`jql=key in (…)`, campos `summary,status,fixVersions`, lotes de 100 claves, paginacion con `nextPageToken`) y versiones del proyecto con `GET /rest/api/3/project/<clave>/versions`.
+- Elegir la proxima release: entre las versiones no liberadas, no archivadas y cuyo nombre cumple `releaseVersionPattern`, la de fecha mas temprana que sea hoy o posterior; la fecha es `releaseDate` o, si falta, la primera `YYYY-MM-DD` del nombre.
+- `deploydeck release status` consulta Jira solo si `jira.server` y `jira.project` estan configurados, no se paso `--no-jira` y hay credenciales (HU-022). Primero comprueba la identidad con `GET /rest/api/3/myself`; solo si responde bien pide las issues y las versiones.
+- Enviar solo las claves que cumplen exactamente `^<jira.project>-[0-9]+$`, reconstruidas a partir de la clave de proyecto validada y del numero; nada de un nombre de rama se concatena en el JQL.
+- Linea de cabecera `Jira: <host> · próxima release: <nombre> (<fecha>, faltan N días)` despues de `Último fetch:` (y de `Rama de release:`), con sus variantes `es hoy`, `faltan 1 día`, sin fecha y sin proxima release.
+- Columna `JIRA` entre `MAIN` y `RAMA` con el estado de la historia, o `—` si no hay dato.
+- Avisos de desacuerdo al final de la fila: `⚠ Jira no la da por lista`, `⚠ Jira la da por cerrada`, `⚠ Jira la da por lista`, `⚠ Jira sin cerrar`.
+- Detalle por ticket: resumen en la primera linea, linea `JIRA` con el estado y las versiones de correccion, y el aviso como ultima linea.
+- Flag `--no-jira` para imprimir el tablero solo con git.
+- Quitar los caracteres de control de todo texto que viene de Jira antes de imprimirlo.
+- Documentar en el README la columna, los avisos, la linea de proxima release, `--no-jira` y las tres claves nuevas.
+
+### Criterios De Aceptacion
+
+- Dado `jira.server` y `jira.project` configurados y credenciales validas, cuando se ejecuta `deploydeck release status`, entonces el tablero muestra la linea `Jira: <host>` con la proxima release, la columna `JIRA` con el estado de cada historia y los avisos de desacuerdo.
+- Dado que `jira` no esta configurado, que falta `jira.project` o que se pasa `--no-jira`, cuando se ejecuta `release status`, entonces la salida es identica byte a byte a la del tablero sin Jira, no se lee el almacen de credenciales y no se envia ninguna peticion.
+- Dado Jira configurado pero sin credenciales, con credenciales rechazadas, con un error al resolver las credenciales o con cualquier fallo de una peticion, cuando se ejecuta `release status`, entonces el tablero se imprime igual que sin Jira mas una linea `Jira: no disponible (<motivo>)` y el comando termina con exit 0.
+- Dado credenciales que Jira rechaza en `/rest/api/3/myself`, cuando se ejecuta `release status`, entonces no se envia ninguna busqueda.
+- Dado una seccion `jira` invalida, cuando se ejecuta `release status`, entonces falla con `release status: config: jira.…` antes de cualquier trabajo de git o de red y no imprime ningun tablero.
+- Dado una fila cuyo ticket es de otro proyecto, una fila sin ticket o una clave que Jira no devuelve, cuando se pinta el tablero, entonces su columna `JIRA` es `—`, no tiene aviso de Jira y su clave no se envia a Jira.
+- Dado una rama cuyo nombre contiene texto como `PROJ-1) OR project = SECRET (`, cuando se consulta Jira, entonces el JQL enviado es exactamente `key in (PROJ-1)`.
+- Dado `readyStatuses` (R) y `doneStatuses` (D), cuando una `CANDIDATA` o `EN RELEASE` tiene un estado que no esta en R ni en D, entonces la fila termina con `⚠ Jira no la da por lista`; cuando una `CANDIDATA`, `EN RELEASE` o `EN CURSO` tiene un estado de D, con `⚠ Jira la da por cerrada`; cuando una `EN CURSO` tiene un estado de R, con `⚠ Jira la da por lista`; cuando una `EN MAIN` tiene un estado que no esta en D, con `⚠ Jira sin cerrar`. Cada regla necesita configuradas las listas que menciona y hay como mucho un aviso de Jira por fila.
+- Dado una fila con aviso de base y aviso de Jira, cuando se pinta, entonces el de Jira va despues, separado por dos espacios; una fila `EN CURSO` mantiene primero su `falta …`.
+- Dado un ticket con datos en Jira, cuando se ejecuta `release status <TICKET>`, entonces la primera linea anade ` — <resumen>`, hay una linea `JIRA` despues de `MAIN` con el estado y las versiones de correccion, solo se pide esa clave y no se piden las versiones; sin datos o con Jira no disponible el bloque es el de siempre.
+- Dado un resumen, un estado o un nombre de version con saltos de linea o secuencias de escape, cuando se imprime, entonces esos caracteres de control se eliminan y no aparece ninguna linea ni secuencia de terminal falsa.
+- Dado cualquier camino del comando (exito, sin credenciales, rechazo, fallo de red, servidor que devuelve la cabecera `Authorization`), entonces el token no aparece en stdout, stderr ni en el error.
+
+### Test E2E
+
+- Harness: repositorio git temporal + `deploydeck.yaml` con seccion `jira` + almacen de credenciales en memoria + servidor Jira falso (`httptest` TLS) que registra rutas y JQL + reloj fijo.
+- Seed: historias en INT y UAT (candidata y en curso), credenciales en el almacen en memoria, issues y versiones en el servidor falso.
+- Asserta: salida completa del tablero y del detalle con Jira; orden de las peticiones (`/myself`, busqueda, versiones); JQL decodificado; sin Jira o con `--no-jira` la salida es la del tablero de HU-021 y no hay peticiones ni lecturas del almacen.
+- Variantes: sin credenciales, 401/403 en la identidad, 500 en la busqueda, fallo en las versiones, servidor caido, variables de entorno incompletas o de otro host, `jira.project` ausente, seccion `jira` invalida, ticket de otro proyecto, nombre de rama hostil, `--all` con `EN MAIN`, detalle de un ticket que Jira no devuelve, texto remoto con caracteres de control, servidor que devuelve las credenciales en cada campo (el token no se filtra).
+- En CI: si (nunca toca el almacen real ni un Jira real).
+
 ## Orden De Implementacion Recomendado
 
 1. HU-001 - Validar prerequisitos locales.
@@ -1334,6 +1382,7 @@ Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, peg
 17b. HU-020 - Deploy a entorno sin gate desde el resultado.
 17c. HU-021 - Tablero de release (solo lectura).
 17d. HU-022 - Autenticacion con Jira.
+17e. HU-023 - Estado de Jira en el tablero de release.
 18. HU-018 - Modos standalone (futuro).
 19. HU-015 - Quick deploy opcional (futuro).
 
@@ -1363,6 +1412,7 @@ Tallas: S = 1-2 dias, M = 3-5 dias, L = 1-2 semanas (una persona, sin pulir UI m
 | HU-020 | Deploy sin gate desde el resultado | Productizacion | S |
 | HU-021 | Tablero de release (solo lectura) | Productizacion | M |
 | HU-022 | Autenticacion con Jira | Productizacion | M |
+| HU-023 | Estado de Jira en el tablero de release | Productizacion | M |
 | HU-018 | Modos standalone | Futuro | M |
 | HU-015 | Quick deploy | Futuro | S |
 
@@ -1416,3 +1466,4 @@ Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de ca
 | HU-020 | fs + sf-fake | deploy desde el resultado en entorno sin gate | si |
 | HU-021 | temp | tablero de release, detalle por ticket y errores, sin escrituras | si |
 | HU-022 | fs + jira-fake | login, logout y status de Jira; chequeo no bloqueante en doctor | si |
+| HU-023 | temp + jira-fake | estado de Jira, avisos y proxima release en el tablero; Jira nunca lo hace fallar | si |
