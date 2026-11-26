@@ -393,3 +393,30 @@ func TestCompareBasesWithoutPromotionPredicateKeepsTheSuffixRule(t *testing.T) {
 		t.Errorf("Base = %+v, want %+v", got, want)
 	}
 }
+
+// S6b: a promotion branch aimed at a non-environment target (production) is
+// still a promotion branch, so it is never a base candidate.
+func TestClassifyPromotionBranchToProductionIsNotACandidate(t *testing.T) {
+	facts := release.Facts{
+		EnvMerges:      demoMerges(),
+		RemoteBranches: []string{"deploy/DEMO-2-to-INT", "deploy/DEMO-2-to-UAT", "deploy/DEMO-2-to-main", "DEMO-2-mi-cambio", "INT", "UAT", "main"},
+	}
+	board := release.Classify(facts, demoOptions())
+	if got := board.Stories[0].Branch; got != "DEMO-2-mi-cambio" {
+		t.Fatalf("Branch = %q, want DEMO-2-mi-cambio", got)
+	}
+}
+
+// S6b: the lookup compares the full normalized ticket, never a prefix of it.
+func TestClassifyPromotionLookupDoesNotMatchTicketPrefixes(t *testing.T) {
+	opts := demoOptions()
+	opts.TicketPatterns = []string{"DEMO-?[0-9]+"}
+	facts := release.Facts{
+		EnvMerges:      demoMerges(),
+		RemoteBranches: []string{"DEMO-21-feature", "DEMO-20-x", "demo2-mi-cambio", "INT", "UAT", "main"},
+	}
+	board := release.Classify(facts, opts)
+	if got := board.Stories[0].Branch; got != "demo2-mi-cambio" {
+		t.Fatalf("Branch = %q, want demo2-mi-cambio", got)
+	}
+}
