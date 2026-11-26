@@ -29,6 +29,7 @@ import (
 	"github.com/malavolta/DeployDeck/internal/prereq"
 	"github.com/malavolta/DeployDeck/internal/runs"
 	"github.com/malavolta/DeployDeck/internal/salesforce"
+	"github.com/malavolta/DeployDeck/internal/secret"
 	"github.com/malavolta/DeployDeck/internal/update"
 	"github.com/malavolta/DeployDeck/internal/version"
 )
@@ -48,6 +49,11 @@ type Deps struct {
 	// wires the real program; tests inject a fake to assert routing without
 	// launching a terminal program.
 	RunTUI func(dir string) error
+	// Jira returns the collaborators of the `jira` commands (credential
+	// store, environment, HTTP client, terminal). main() wires
+	// defaultJiraDeps; tests inject fakes. Nil makes every jira command
+	// fail instead of reaching for the real credential store.
+	Jira func() jiraDeps
 }
 
 // newRootCmd builds the deploydeck Cobra root command and registers its
@@ -73,6 +79,7 @@ func newRootCmd(deps Deps) *cobra.Command {
 	root.AddCommand(newDoctorCmd(deps))
 	root.AddCommand(newRunsCmd())
 	root.AddCommand(newPRCmd())
+	root.AddCommand(newJiraCmd(deps))
 
 	root.Version = version.String()
 
@@ -208,7 +215,18 @@ func defaultChecker(dir string) (*prereq.Checker, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newChecker(cfg, r)
+	checker, err := newChecker(cfg, r)
+	if err != nil {
+		return nil, err
+	}
+	// Jira backs the informative, non-blocking Jira doctor check
+	// (jira-auth, HU-022). Like AI it is wired ONLY when configured, so a
+	// project without a `jira:` section holds no path to the operating
+	// system's credential store.
+	if cfg.Jira.Server != "" {
+		checker.Jira = composeJiraConnect(os.Getenv, secret.NewKeyring(), nil)
+	}
+	return checker, nil
 }
 
 // composeAIClient builds the real internal/ai.Client backing Checker.AI/
@@ -351,6 +369,7 @@ func main() {
 	deps := Deps{
 		NewChecker: defaultChecker,
 		RunTUI:     defaultRunTUI,
+		Jira:       defaultJiraDeps,
 	}
 
 	err := newRootCmd(deps).Execute()
