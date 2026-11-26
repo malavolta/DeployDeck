@@ -193,6 +193,51 @@ func TestService_CherryLimited_Integration(t *testing.T) {
 	}
 }
 
+// TestService_CountNonMergeCommits_Integration proves, against real git,
+// that a range containing a merge commit counts every non-merge commit the
+// merge brought in but not the merge itself, and that an empty range is 0.
+func TestService_CountNonMergeCommits_Integration(t *testing.T) {
+	dir := newTempRepo(t)
+	runner := exec.NewOSRunner()
+	svc := git.New(runner)
+	ctx := context.Background()
+
+	runGit(t, runner, dir, "checkout", "-b", "story", "main")
+	writeAndCommit(t, runner, dir, "s1.txt", "one\n", "story: one")
+	writeAndCommit(t, runner, dir, "s2.txt", "two\n", "story: two")
+
+	// story-UAT merges its base in (same commits by identity), then adds one.
+	runGit(t, runner, dir, "checkout", "-b", "story-UAT", "main")
+	writeAndCommit(t, runner, dir, "env.txt", "env\n", "UAT: own commit")
+	runGit(t, runner, dir, "merge", "--no-ff", "-m", "Merge branch 'story' into story-UAT", "story")
+	writeAndCommit(t, runner, dir, "extra.txt", "extra\n", "UAT: extra")
+
+	withMerges := trimNewline(string(runGit(t, runner, dir, "rev-list", "--count", "main..story-UAT").Stdout))
+	if withMerges != "5" {
+		t.Fatalf("test setup: main..story-UAT has %s commits, want 5 (4 plus the merge)", withMerges)
+	}
+
+	count, err := svc.CountNonMergeCommits(ctx, dir, "main..story-UAT")
+	if err != nil {
+		t.Fatalf("CountNonMergeCommits: unexpected error: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("count = %d, want 4 (the merge commit is not counted)", count)
+	}
+
+	empty, err := svc.CountNonMergeCommits(ctx, dir, "story-UAT..main")
+	if err != nil {
+		t.Fatalf("CountNonMergeCommits on an empty range: unexpected error: %v", err)
+	}
+	if empty != 0 {
+		t.Fatalf("empty range count = %d, want 0", empty)
+	}
+
+	if _, err := svc.CountNonMergeCommits(ctx, dir, "main..does-not-exist"); err == nil {
+		t.Errorf("CountNonMergeCommits: expected an error for an unknown ref")
+	}
+}
+
 // TestService_RemoteBranchNames_Integration proves origin/HEAD and other
 // remotes are excluded and the origin/ prefix is stripped.
 func TestService_RemoteBranchNames_Integration(t *testing.T) {

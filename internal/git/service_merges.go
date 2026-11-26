@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -88,6 +89,33 @@ func (s *Service) CherryLimited(ctx context.Context, dir, upstream, head, limit 
 	}
 
 	return ParseCherryOutput(result.Stdout), nil
+}
+
+// CountNonMergeCommits runs `git rev-list --no-merges --count <rev>` and
+// returns how many non-merge commits rev selects. rev may be a ref or a
+// range ("M^1..M^2"); an empty range is 0, not an error. An answer that is
+// not a non-negative integer is an error.
+func (s *Service) CountNonMergeCommits(ctx context.Context, dir, rev string) (int, error) {
+	root, err := s.RepoRoot(ctx, dir)
+	if err != nil {
+		return 0, err
+	}
+
+	req := newRequest(root, "rev-list", "--no-merges", "--count", rev)
+	result, err := s.runner.Run(ctx, req)
+	if err != nil {
+		return 0, fmt.Errorf("git: counting non-merge commits of %s in %s: %w", rev, root, err)
+	}
+	if result.ExitCode != 0 {
+		return 0, fmt.Errorf("git: counting non-merge commits of %s in %s: %s", rev, root, strings.TrimSpace(string(result.Stderr)))
+	}
+
+	out := strings.TrimSpace(string(result.Stdout))
+	count, err := strconv.Atoi(out)
+	if err != nil || count < 0 {
+		return 0, fmt.Errorf("git: counting non-merge commits of %s in %s: unexpected output %q", rev, root, out)
+	}
+	return count, nil
 }
 
 // RemoteBranchNames returns the remote-tracking branches of origin WITHOUT

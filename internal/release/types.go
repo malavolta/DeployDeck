@@ -20,6 +20,7 @@ type GitReader interface {
 	FirstParentMerges(ctx context.Context, dir, rev string, since time.Time) ([]git.Commit, error)
 	ReachableMerges(ctx context.Context, dir, rev string) ([]git.Commit, error)
 	CherryLimited(ctx context.Context, dir, upstream, head, limit string) (map[string]byte, error)
+	CountNonMergeCommits(ctx context.Context, dir, rev string) (int, error)
 	RemoteBranchNames(ctx context.Context, dir string) ([]string, error)
 }
 
@@ -95,9 +96,10 @@ const (
 	BaseUnknown
 )
 
-// BaseCheck is the base comparison of a row: Total commits compared and how
-// many of them are Unmatched in the base. Both are zero unless Status is
-// BaseMatches or BaseDiffers.
+// BaseCheck is the base comparison of a row: Total is the number of
+// non-merge commits the compared merges brought in (M^1..M^2 of each), and
+// Unmatched how many of them have no equivalent in the base. Both are zero
+// unless Status is BaseMatches or BaseDiffers.
 type BaseCheck struct {
 	Status           BaseStatus
 	Total, Unmatched int
