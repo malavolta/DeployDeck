@@ -171,10 +171,16 @@ release:
   # YYYY-MM-DD date. Default: since the previous release reached production
   # (60 days when there is none).
   window: 6w
+
+# Jira Cloud site and, optionally, a project key. Optional: omit the block and
+# DeployDeck runs the same. Credentials NEVER go in this file — see "Jira".
+jira:
+  server: https://your-site.atlassian.net
+  project: PROJ
 ```
 
 `branches`, `sandboxes`, `ticketPatterns`, `branchFormat` and `delta` are
-required; `projectDir`, `gates`, `quickDeploy` and `ai` are optional and
+required; `projectDir`, `gates`, `quickDeploy`, `ai` and `jira` are optional and
 default to off (`projectDir` defaults to a flat layout — see above).
 `release` is optional too; its defaults are noted in the block above.
 
@@ -210,6 +216,9 @@ deploydeck doctor             # check prerequisites
 deploydeck pr verify <url>    # confirm a PR was created by DeployDeck (exit 0 = ok)
 deploydeck runs prune         # trim local run history
 deploydeck release status     # read-only release board (see below)
+deploydeck jira login         # verify a Jira API token and store it safely
+deploydeck jira status        # where the Jira credentials come from, and whether Jira accepts them
+deploydeck jira logout        # delete the stored Jira token
 deploydeck --version
 ```
 
@@ -285,6 +294,77 @@ creates no files. It reads the remote-tracking refs (`origin/<branch>`) as they
 are, so run `git fetch` first; `Último fetch` shows how old the data is. The
 columns, the release-branch glob, the candidate rule and the default window come
 from the optional [`release:` block](#configure).
+
+## Jira
+
+DeployDeck can hold credentials for a Jira Cloud site. Today they are used for
+one thing only: checking that Jira accepts them and that the configured project
+is visible (`deploydeck jira status`, and a non-blocking line in
+`deploydeck doctor`). No Jira data is read, shown or written yet.
+
+Point DeployDeck at the site in `deploydeck.yaml`. `server` must be an `https`
+URL with a host and nothing else; `project` is optional:
+
+```yaml
+jira:
+  server: https://your-site.atlassian.net
+  project: PROJ
+```
+
+Create a **classic API token** at
+<https://id.atlassian.com/manage-profile/security/api-tokens> ("Create API
+token"), then:
+
+```sh
+deploydeck jira login     # asks for the account e-mail, then the token (hidden)
+deploydeck jira status    # server, credential source, identity and project checks
+deploydeck jira logout    # deletes the stored token of the configured server
+```
+
+`login` checks the credentials against Jira **before** saving anything: a token
+Jira rejects, or an account that cannot see `jira.project`, is never stored.
+`status` exits 1 when there are no credentials, when Jira rejects them or when
+the project is not visible.
+
+**Where the token is stored.** In the operating system's credential store, one
+entry per Jira server (service `deploydeck-jira`, account = the server host):
+
+| OS | Store |
+|----|-------|
+| macOS | Keychain |
+| Windows | Credential Manager |
+| Linux | Secret Service (GNOME Keyring, KWallet, …) |
+
+The token is never written to `deploydeck.yaml`, `.deploydeck/`, run artifacts,
+logs or command output, and no command takes it as an argument, so it stays out
+of your shell history and the process list.
+
+**Non-interactive login.** `--token-stdin` reads the token from standard input
+(first line) and requires `--email`; when standard input is a terminal the token
+is still read hidden. Pipe it from your secret manager — do not type the token
+into the command line:
+
+```sh
+op read "op://Private/Jira API token/credential" |
+  deploydeck jira login --email you@example.com --token-stdin
+```
+
+**Environment variables.** Where there is no credential store (CI, a headless
+Linux box), set these three variables instead of running `login`; they take
+precedence over the stored entry:
+
+```sh
+export DEPLOYDECK_JIRA_HOST=giss.atlassian.net   # the host of jira.server (with its port, if any)
+export DEPLOYDECK_JIRA_EMAIL=you@example.com
+export DEPLOYDECK_JIRA_TOKEN=...                 # inject from the CI secret store
+```
+
+`DEPLOYDECK_JIRA_HOST` binds the credentials to one server: they are used only
+when it equals the host of `jira.server` (case-insensitive). If it names another
+host DeployDeck refuses to send them and reports an error, so a repository whose
+`deploydeck.yaml` points at a different server never receives your token.
+Setting only one or two of the three is an error. `JIRA_API_TOKEN` is
+deliberately not read.
 
 ## Notes
 
