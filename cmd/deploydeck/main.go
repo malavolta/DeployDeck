@@ -72,6 +72,7 @@ func newRootCmd(deps Deps) *cobra.Command {
 
 	root.AddCommand(newDoctorCmd(deps))
 	root.AddCommand(newRunsCmd())
+	root.AddCommand(newReleaseCmd())
 	root.AddCommand(newPRCmd())
 
 	root.Version = version.String()

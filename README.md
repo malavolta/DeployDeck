@@ -209,11 +209,74 @@ deploydeck                    # launch the TUI
 deploydeck doctor             # check prerequisites
 deploydeck pr verify <url>    # confirm a PR was created by DeployDeck (exit 0 = ok)
 deploydeck runs prune         # trim local run history
+deploydeck release status     # read-only release board (see below)
 deploydeck --version
 ```
 
 `pr verify` uses distinct exit codes (0 verified · 1 mismatch · 2 no marker ·
 3 dev · 4 degraded), so it fits straight into CI.
+
+### Release board
+
+`deploydeck release status` shows, per story, which environment branches it is
+merged into and whether it is a release candidate: merged into a required
+environment and not yet in production. It reads merge commits only, so it needs
+neither `gh` nor Jira.
+
+```sh
+deploydeck release status [TICKET] [--since <window>] [--release <branch>] [--all]
+```
+
+- `TICKET` prints the detail of one story instead of the board. It is
+  normalized like branch names are: `proj123` finds `PROJ-123`.
+- `--since` sets where the window starts: `Nd`, `Nw`, `Nm` (days, weeks,
+  calendar months ago) or a `YYYY-MM-DD` date. It wins over `release.window`;
+  with neither, the window starts when the previous release reached production
+  (60 days back when there is none).
+- `--release <branch>` names the open release branch, without `origin/`. It
+  adds a `RELEASE` column and the `EN RELEASE` section.
+- `--all` lists the stories already in production instead of only counting them.
+
+```
+Tablero de release
+Ventana: desde 2026-10-23 (release anterior: Release/Octubre2026)
+Último fetch: 2026-11-26 12:55
+
+CANDIDATAS (1)
+  HISTORIA  INT  UAT  MAIN  RAMA
+  PROJ-123  ✔    ✔    ·     feature/PROJ-123  ⚠ base ≠ UAT (1 de 2 commits sin equivalente)
+
+EN CURSO (1)
+  HISTORIA  INT  UAT  MAIN  RAMA
+  PROJ-130  ✔    ·    ·     feature/PROJ-130  falta UAT
+
+EN MAIN (39) — usar --all para listarlas
+
+Resumen: 1 candidatas · 1 en curso · 0 en release · 0 sin ticket · 39 en main
+```
+
+```
+$ deploydeck release status PROJ-123
+PROJ-123
+   INT   MERGEADO  #926  2026-11-23  feature/PROJ-123-INT
+   UAT   MERGEADO  #927  2026-11-23  feature/PROJ-123-UAT
+   MAIN  NO ESTÁ
+CANDIDATA A RELEASE — NO ESTÁ EN MAIN
+⚠ base ≠ UAT (1 de 2 commits sin equivalente)
+```
+
+`RAMA` is the story's base branch, the one with no environment suffix, which is
+what goes to the release. A candidate carries a warning when that branch is
+missing on the remote (`⚠ sin rama base`) or lacks commits that were merged into
+the required environment (`⚠ base ≠ UAT`); the warning never changes the state.
+Merged branches with no ticket in their name are listed apart under
+`SIN TICKET`.
+
+The command is read-only: it never fetches, never writes to the repository and
+creates no files. It reads the remote-tracking refs (`origin/<branch>`) as they
+are, so run `git fetch` first; `Último fetch` shows how old the data is. The
+columns, the release-branch glob, the candidate rule and the default window come
+from the optional [`release:` block](#configure).
 
 ## Notes
 
