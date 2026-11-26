@@ -169,11 +169,23 @@ func unexpectedStatus(status int, path string) error {
 	return fmt.Errorf("jira: unexpected status %d from %s", status, path)
 }
 
-// get sends an authenticated GET for path (already escaped) and returns the
-// status with at most maxResponseBodyBytes of the body. The body is read
-// only for a 200, the one status whose body a caller uses.
+// get sends an authenticated GET for path (already escaped), without a
+// query string. See getQuery.
 func (c *Client) get(ctx context.Context, path string) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	return c.getQuery(ctx, path, "")
+}
+
+// getQuery sends an authenticated GET for path (already escaped) plus
+// rawQuery (already encoded, "" for none) and returns the status with at
+// most maxResponseBodyBytes of the body. The body is read only for a 200,
+// the one status whose body a caller uses. Its own error texts name the
+// path only, never the query.
+func (c *Client) getQuery(ctx context.Context, path, rawQuery string) (int, []byte, error) {
+	target := c.baseURL + path
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 0, nil, fmt.Errorf("jira: building request for %s: %w", path, err)
 	}

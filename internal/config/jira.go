@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -22,6 +23,30 @@ type JiraConfig struct {
 	Server string `yaml:"server"`
 	// Project is an optional Jira project key (e.g. "PROYECTO").
 	Project string `yaml:"project"`
+	// ReadyStatuses are the Jira status names that mean "ready to release"
+	// (jira-status, HU-023). Optional; compared case-insensitively after
+	// trimming. No entry may be empty.
+	ReadyStatuses []string `yaml:"readyStatuses"`
+	// DoneStatuses are the Jira status names that mean "released".
+	// Optional; same comparison and rule as ReadyStatuses.
+	DoneStatuses []string `yaml:"doneStatuses"`
+	// ReleaseVersionPattern is a glob (path.Match syntax) over Jira version
+	// names that selects the release versions. Optional: Load does not
+	// default it, EffectiveReleaseVersionPattern does.
+	ReleaseVersionPattern string `yaml:"releaseVersionPattern"`
+}
+
+// DefaultJiraReleaseVersionPattern is the glob used when
+// jira.releaseVersionPattern is not set.
+const DefaultJiraReleaseVersionPattern = "Release *"
+
+// EffectiveReleaseVersionPattern returns ReleaseVersionPattern, or
+// DefaultJiraReleaseVersionPattern when it is not set.
+func (j JiraConfig) EffectiveReleaseVersionPattern() string {
+	if j.ReleaseVersionPattern == "" {
+		return DefaultJiraReleaseVersionPattern
+	}
+	return j.ReleaseVersionPattern
 }
 
 // jiraProjectKeyPattern is the shape of a Jira project key. Go's `$`
@@ -32,7 +57,8 @@ var jiraProjectKeyPattern = regexp.MustCompile(`^[A-Z][A-Z0-9_]+$`)
 // Configured reports whether any JiraConfig field was set, so Validate
 // applies its rules only once the user has opted into the section.
 func (j JiraConfig) Configured() bool {
-	return j.Server != "" || j.Project != ""
+	return j.Server != "" || j.Project != "" ||
+		len(j.ReadyStatuses) > 0 || len(j.DoneStatuses) > 0 || j.ReleaseVersionPattern != ""
 }
 
 // Host returns the lower-cased host (including a port, when one is given)
@@ -66,7 +92,29 @@ func (j JiraConfig) Validate() error {
 		return fmt.Errorf("config: jira.project %q must look like a Jira project key (for example PROYECTO)", j.Project)
 	}
 
+	if hasBlankEntry(j.ReadyStatuses) {
+		return fmt.Errorf("config: jira.readyStatuses has an empty entry")
+	}
+	if hasBlankEntry(j.DoneStatuses) {
+		return fmt.Errorf("config: jira.doneStatuses has an empty entry")
+	}
+	// path.Match reports a malformed pattern whatever the name is.
+	if _, err := path.Match(j.ReleaseVersionPattern, ""); err != nil {
+		return fmt.Errorf("config: jira.releaseVersionPattern %q is not a valid glob", j.ReleaseVersionPattern)
+	}
+
 	return nil
+}
+
+// hasBlankEntry reports whether any entry is empty once trimmed (status
+// names are compared after trimming, so a blank one could match nothing).
+func hasBlankEntry(entries []string) bool {
+	for _, entry := range entries {
+		if strings.TrimSpace(entry) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // isBareHTTPSURL reports whether server is exactly an https scheme plus a

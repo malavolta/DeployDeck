@@ -3,6 +3,7 @@ package prereq_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -234,7 +235,7 @@ func TestChecker_CheckJira_ConnectorSeesTheConfiguredSection(t *testing.T) {
 	if _, err := checker.CheckJira(context.Background()); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got != jiraConfig("PROYECTO").Jira {
+	if !reflect.DeepEqual(got, jiraConfig("PROYECTO").Jira) {
 		t.Fatalf("connector received %+v", got)
 	}
 }
