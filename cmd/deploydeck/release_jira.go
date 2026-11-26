@@ -17,11 +17,18 @@ import (
 // plain values. It only reads, and it cannot fail the command: every
 // problem becomes the reason of the board's "Jira: no disponible (…)" line.
 
+// releaseJiraDeadline is the time limit of everything one `release status`
+// run asks Jira (S9b). A variable so that a test can shorten it.
+var releaseJiraDeadline = 30 * time.Second
+
 // fetchReleaseJira asks Jira about stories with cfg's server and project,
 // in the order of S3: identity first (Jira answers a search made with
 // rejected credentials with 200 and no issues), then the issues, then the
 // project's versions when withVersions. Any failure at any step returns a
-// view that is only its reason; nothing fetched before it is kept.
+// view that is only its reason; nothing fetched before it is kept. All of
+// it runs under releaseJiraDeadline, and running out of time is one more
+// failure. Every string of the view that came from Jira is already clean
+// (releaseJiraText) and free of the credentials.
 //
 // provider is Deps.Jira. Nil means the command tree was built without Jira
 // collaborators: the answer is then a fixed reason, never the real
@@ -44,16 +51,26 @@ func fetchReleaseJira(ctx context.Context, cfg config.JiraConfig, provider func(
 	}
 
 	// From here on the token is in hand: every error and every piece of
-	// remote text goes through clean before it can be shown. Control
-	// characters go first, so they cannot split a secret to hide it.
+	// remote text is cleaned and redacted before it can be shown.
 	redact := newJiraRedactor(creds.Email, creds.Token)
-	clean := func(s string) string { return redact.text(printable(s)) }
+	// clean is for what Jira says (S9). The secret is replaced as it came,
+	// before collapsing whitespace could turn it into a near copy, and
+	// again once the characters that could split it to hide it are gone.
+	clean := func(s string) string { return redact.text(releaseJiraText(redact.text(s))) }
 	unavailable := func(err error) releaseJiraView {
 		if errors.Is(err, jira.ErrUnauthorized) {
 			return releaseJiraView{Unavailable: releaseJiraRejected}
 		}
-		return releaseJiraView{Unavailable: clean(err.Error())}
+		// An error is this program's text, not Jira's: it only loses its
+		// control characters, which go first so they cannot split a secret.
+		return releaseJiraView{Unavailable: redact.text(printable(err.Error()))}
 	}
+
+	// One time limit for the identity check, every search request and the
+	// versions (S9b), on top of the client's own limit per request. Past
+	// it the request under way fails and the rest fail without being sent.
+	ctx, cancel := context.WithTimeout(ctx, releaseJiraDeadline)
+	defer cancel()
 
 	client, err := jira.NewClient(cfg.Server, creds, deps.HTTPClient)
 	if err != nil {

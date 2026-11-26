@@ -52,7 +52,7 @@ The `jira` section of `deploydeck.yaml` SHALL accept three optional keys: `ready
 
 ### Requirement: Jira Never Makes The Board Fail
 
-When Jira is configured but cannot be used, the board SHALL be printed exactly as without Jira plus one header line stating the reason, and the command SHALL exit 0. The reasons SHALL be: no credentials, rejected credentials (`401` or `403`), a credential-resolution error, and any request error. Any failure at any step SHALL discard the Jira data fetched so far.
+When Jira is configured but cannot be used, the board SHALL be printed exactly as without Jira plus one header line stating the reason, and the command SHALL exit 0. The reasons SHALL be: no credentials, rejected credentials (`401` or `403`), a credential-resolution error, any request error, and the expiry of the time limit of the Jira step. Any failure at any step SHALL discard the Jira data fetched so far.
 
 #### Scenario: No credentials
 - GIVEN Jira configured and neither environment credentials nor a store entry
@@ -77,6 +77,26 @@ When Jira is configured but cannot be used, the board SHALL be printed exactly a
 - WHEN `release status` runs
 - THEN the header has `Jira: no disponible (jira: set DEPLOYDECK_JIRA_HOST, DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN together, or none)`
 - AND no request is sent
+
+### Requirement: Time Limit Of The Jira Step
+
+Everything one run of `release status` asks Jira (the identity check, every search request and the versions) SHALL share a single 30-second deadline, on top of the client's 15 seconds per request. When it expires Jira SHALL be unavailable with the `Jira: no disponible (<error>)` form, the board SHALL be printed without Jira and the command SHALL exit 0.
+
+#### Scenario: A server that does not answer
+- GIVEN a server that holds the identity, a search or the versions request past the deadline
+- WHEN `release status` runs
+- THEN the header has one `Jira: no disponible (…)` line whose reason names the expired deadline
+- AND the rows are those of the board without Jira and the exit code is 0
+
+#### Scenario: Slow requests that add up
+- GIVEN three requests that each answer inside the deadline but together take longer
+- WHEN `release status` runs
+- THEN Jira is unavailable: the deadline is one for the run, not one per request
+
+#### Scenario: Deadline in the detail
+- GIVEN a server that holds the search past the deadline
+- WHEN `release status PROJ-1` runs
+- THEN the block is exactly the one without Jira and the exit code is 0
 
 ### Requirement: release status Validates The Jira Section
 
@@ -245,12 +265,33 @@ EN MAIN
 
 ### Requirement: Remote Text And Credential Safety
 
-Nothing read from Jira SHALL be written anywhere but stdout. Every string that comes from Jira (summary, status, fix version names, the version name of the header line) and every unavailable reason SHALL have its control characters (Unicode category Cc, which includes ESC, CR, LF and TAB) removed before it is printed. The token and the base64 of `email:token` SHALL never appear in stdout, stderr or an error.
+Nothing read from Jira SHALL be written anywhere but stdout. Every string that comes from Jira (summary, status, fix version names, the version name of the header line) SHALL be cleaned before it is printed, both where it enters the view and again where it is rendered: control characters (Unicode category Cc, which includes ESC, CR, LF and TAB) SHALL be removed; format characters (Unicode category Cf: bidirectional overrides and isolates, zero-width characters, soft hyphen, BOM) and the line and paragraph separators (U+2028, U+2029) SHALL be removed; every run of whitespace SHALL be collapsed to one space and the result trimmed. Every unavailable reason SHALL have its control characters removed. In the board, a status longer than 40 characters SHALL be printed as its first 39 followed by `…`, and the `JIRA` column width SHALL be computed from the shortened value; the disagreement rules SHALL compare the whole cleaned status, and the detail SHALL print status and summary whole. The token and the base64 of `email:token` SHALL never appear in stdout, stderr or an error, also when a server echoes them with a removable character in the middle.
 
 #### Scenario: Summary tries to forge a section
 - GIVEN a summary or status `line1\nCANDIDATAS (99)\x1b[2J`
 - WHEN the board or the detail is rendered
 - THEN it is printed as `line1CANDIDATAS (99)[2J`, the output has no extra line and no ESC byte
+
+#### Scenario: Invisible format characters
+- GIVEN a summary or status carrying U+202E, U+2066, U+200B, U+FEFF, U+00AD, U+2028 and U+2029
+- WHEN the board or the detail is rendered
+- THEN none of them is in the output
+
+#### Scenario: Status imitates a warning
+- GIVEN a status `X  ⚠ Jira la da por cerrada` (two spaces, of any kind of whitespace)
+- WHEN the board is rendered
+- THEN its cell reads `X ⚠ Jira la da por cerrada`, with single spaces only
+
+#### Scenario: Long status
+- GIVEN a status of 60 characters that is an entry of `jira.readyStatuses`, written in full
+- WHEN the board is rendered
+- THEN its cell is the first 39 characters followed by `…`, the column is 40 wide, and the row is treated as ready
+- AND the detail prints the 60 characters
+
+#### Scenario: Server splits the echoed token
+- GIVEN a server that echoes the token with an ESC, a newline or a zero-width character in the middle
+- WHEN `release status` runs
+- THEN the output shows `[redacted]` and does not contain the token
 
 #### Scenario: Server echoes the credentials
 - GIVEN a server that puts the `Authorization` header and the token into every text field

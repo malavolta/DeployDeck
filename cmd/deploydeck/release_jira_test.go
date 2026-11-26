@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,7 +18,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/jira"
 	"github.com/malavolta/DeployDeck/internal/release"
 	"github.com/malavolta/DeployDeck/internal/secret"
@@ -615,7 +620,19 @@ type releaseJiraFake struct {
 	// echoAuth makes every text field the server returns carry the
 	// request's Authorization header and the decoded token.
 	echoAuth bool
+	// delay is slept before answering every request. stall is a path whose
+	// request is held until the client gives up (or fakeStallCap passes)
+	// and then answered with an empty 200.
+	delay time.Duration
+	stall string
+	// splitLeak, with echoAuth, is inserted in the middle of the echoed
+	// token, to hide it from a redactor that looks before cleaning.
+	splitLeak string
 }
+
+// fakeStallCap bounds a stalled request, so a client that never gives up
+// fails its test instead of hanging it.
+const fakeStallCap = 3 * time.Second
 
 func newReleaseJiraFake(t *testing.T) *releaseJiraFake {
 	t.Helper()
@@ -637,6 +654,17 @@ func (f *releaseJiraFake) handle(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	f.paths = append(f.paths, r.URL.Path)
 
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	if f.stall != "" && r.URL.Path == f.stall {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(fakeStallCap):
+		}
+		return
+	}
+
 	_, token, ok := r.BasicAuth()
 	if !ok {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -644,7 +672,7 @@ func (f *releaseJiraFake) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	leak := ""
 	if f.echoAuth {
-		leak = " " + r.Header.Get("Authorization") + " " + token
+		leak = " " + r.Header.Get("Authorization") + " " + token[:len(token)/2] + f.splitLeak + token[len(token)/2:]
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1552,4 +1580,523 @@ func TestRunReleaseStatus_Jira_NothingButStdout(t *testing.T) {
 			t.Errorf("release status created %s", entry.Name())
 		}
 	}
+}
+
+// --- T4: hardening after the independent verification (S9, S9b) --------------
+
+// hiddenText carries one of each character S9 removes besides the control
+// characters: a bidirectional override and an isolate, a zero-width space,
+// a BOM, a soft hyphen, and the line and paragraph separators. Cleaned, it
+// is "ABCDEFGH".
+const hiddenText = "A\u202eB\u2066C\u200bD\ufeffE\u00adF\u2028G\u2029H"
+
+// forgedWarningStatus imitates the two-space separator that precedes a
+// warning; cleaned, it is forgedWarningCell.
+const (
+	forgedWarningStatus = "X  ⚠ Jira la da por cerrada"
+	forgedWarningCell   = "X ⚠ Jira la da por cerrada"
+)
+
+// longStatus has 60 characters, two of them outside ASCII; in the board it
+// is cut to longStatusCell (39 characters and the ellipsis).
+const (
+	longStatus     = "LISTO PARA LIBERAR TRAS LA VALIDACIÓN DEL COMITÉ DE CAMBIOS."
+	longStatusCell = "LISTO PARA LIBERAR TRAS LA VALIDACIÓN D…"
+)
+
+// assertCleanJiraText fails when text carries anything S9 removes: a
+// control character (newlines are allowed only when lines is true, for a
+// whole output), a format character, or a line or paragraph separator.
+func assertCleanJiraText(t *testing.T, name, text string, lines bool) {
+	t.Helper()
+	for _, r := range text {
+		if r == '\n' && lines {
+			continue
+		}
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			t.Errorf("%s carries %U: %q", name, r, text)
+			return
+		}
+	}
+}
+
+func TestReleaseJiraNumber_Boundaries(t *testing.T) {
+	accepted := map[string]int{"PROJ-1": 1, "PROJ-007": 7}
+	for ticket, want := range accepted {
+		if got, ok := releaseJiraNumber("PROJ", ticket); !ok || got != want {
+			t.Errorf("releaseJiraNumber(PROJ, %q) = %d, %v; want %d, true", ticket, got, ok, want)
+		}
+	}
+	rejected := []string{
+		"PROJ-0", "PROJ-99999999999999999999", "PROJ--1", "PROJ-+1", "PROJ-１２", "PROJ-٣",
+		"proj-1", "PROJ-1 ", "PROJ-1\n", "PROJ-", "PROJ-1) OR x", "XPROJ-1", "PROJ-1-2",
+		"PROJ-5&maxResults=9", "",
+	}
+	for _, ticket := range rejected {
+		if got, ok := releaseJiraNumber("PROJ", ticket); ok || got != 0 {
+			t.Errorf("releaseJiraNumber(PROJ, %q) = %d, %v; want 0, false", ticket, got, ok)
+		}
+	}
+}
+
+// TestRenderReleaseBoard_JiraDoneWinsOnInProgress: a status that is in both
+// lists on an EN CURSO row is the second row of the S7 table, not the third.
+func TestRenderReleaseBoard_JiraDoneWinsOnInProgress(t *testing.T) {
+	view := sampleView(release.Board{
+		Environments: []string{"INT", "UAT"},
+		Window:       sampleWindow(),
+		Stories:      []release.Story{inProgress("P-1", "feature/P-1", []string{"UAT"}, "INT")},
+	})
+	view.Jira = fetchedJira(map[string]releaseJiraIssue{"P-1": withStatus("HECHO")})
+	view.Jira.ReadyStatuses = []string{"HECHO"}
+	view.Jira.DoneStatuses = []string{"hecho"}
+
+	want := sampleBoardHeader + `Jira: giss.atlassian.net
+
+EN CURSO (1)
+  HISTORIA  INT  UAT  MAIN  JIRA   RAMA
+  P-1       ✔    ·    ·     HECHO  feature/P-1  falta UAT  ⚠ Jira la da por cerrada
+
+Resumen: 0 candidatas · 1 en curso · 0 en release · 0 sin ticket · 0 en main
+`
+	assertRendered(t, renderBoard(view), want)
+}
+
+func TestRenderRelease_JiraFormatCharactersRemoved(t *testing.T) {
+	story := candidate("PROJ-7", "feature/PROJ-7", release.BaseCheck{Status: release.BaseMatches, Total: 1}, "UAT")
+	board := release.Board{Environments: []string{"INT", "UAT"}, Window: sampleWindow(), Stories: []release.Story{story}}
+	jiraView := fetchedJira(map[string]releaseJiraIssue{
+		"PROJ-7": {Summary: hiddenText, Status: hiddenText, FixVersions: []string{"v\u202e1", "\u200b\ufeff", "v\u20282"}},
+	})
+	jiraView.HasNext = true
+	jiraView.NextName = "Release\u202e 2026\u2029\u200b"
+
+	view := sampleView(board)
+	view.Jira = jiraView
+	wantBoard := sampleBoardHeader + `Jira: giss.atlassian.net · próxima release: Release 2026
+
+CANDIDATAS (1)
+  HISTORIA  INT  UAT  MAIN  JIRA      RAMA
+  PROJ-7    ·    ✔    ·     ABCDEFGH  feature/PROJ-7  ⚠ Jira no la da por lista
+
+Resumen: 1 candidatas · 0 en curso · 0 en release · 0 sin ticket · 0 en main
+`
+	got := renderBoard(view)
+	assertRendered(t, got, wantBoard)
+	assertCleanJiraText(t, "board", got, true)
+
+	// A fix version that is only format characters disappears.
+	wantDetail := `PROJ-7 — ABCDEFGH
+   INT   —
+   UAT   MERGEADO  -  2026-11-23
+   MAIN  NO ESTÁ
+   JIRA  ABCDEFGH · v1, v2
+CANDIDATA A RELEASE — NO ESTÁ EN MAIN
+⚠ Jira no la da por lista
+`
+	got = renderJiraDetail(t, board, "PROJ-7", jiraView)
+	assertRendered(t, got, wantDetail)
+	assertCleanJiraText(t, "detail", got, true)
+}
+
+// TestRenderRelease_JiraWhitespaceCollapsed: a status cannot imitate the
+// two-space gap that separates a row's cells and warnings, whatever
+// whitespace it is written with.
+func TestRenderRelease_JiraWhitespaceCollapsed(t *testing.T) {
+	story := candidate("PROJ-7", "feature/PROJ-7", release.BaseCheck{Status: release.BaseMatches, Total: 1}, "UAT")
+	board := release.Board{Environments: []string{"INT", "UAT"}, Window: sampleWindow(), Stories: []release.Story{story}}
+
+	wantBoard := sampleBoardHeader + "Jira: giss.atlassian.net · próxima release: Release 2026\n\n" +
+		"CANDIDATAS (1)\n" +
+		"  HISTORIA  INT  UAT  MAIN  JIRA" + strings.Repeat(" ", utf8.RuneCountInString(forgedWarningCell)-4) + "  RAMA\n" +
+		"  PROJ-7    ·    ✔    ·     " + forgedWarningCell + "  feature/PROJ-7  ⚠ Jira no la da por lista\n\n" +
+		"Resumen: 1 candidatas · 0 en curso · 0 en release · 0 sin ticket · 0 en main\n"
+	wantDetail := "PROJ-7 — Alta de expedientes\n" +
+		"   INT   —\n" +
+		"   UAT   MERGEADO  -  2026-11-23\n" +
+		"   MAIN  NO ESTÁ\n" +
+		"   JIRA  " + forgedWarningCell + " · Release 2026, v 2\n" +
+		"CANDIDATA A RELEASE — NO ESTÁ EN MAIN\n" +
+		"⚠ Jira no la da por lista\n"
+
+	for name, gap := range map[string]string{
+		"two spaces":               "  ",
+		"no-break spaces":          "\u00a0\u00a0",
+		"ideographic and em space": "\u3000\u2003",
+		"a zero-width between two": " \u200b ",
+		"a tab between two":        " \t ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			status := strings.Replace(forgedWarningStatus, "  ", gap, 1)
+			jiraView := fetchedJira(map[string]releaseJiraIssue{
+				"PROJ-7": {
+					Summary:     gap + "Alta" + gap + "de" + gap + "expedientes" + gap,
+					Status:      gap + status + gap,
+					FixVersions: []string{"Release" + gap + "2026", "v" + gap + "2"},
+				},
+			})
+			jiraView.HasNext = true
+			jiraView.NextName = "Release" + gap + "2026"
+
+			view := sampleView(board)
+			view.Jira = jiraView
+			assertRendered(t, renderBoard(view), wantBoard)
+			assertRendered(t, renderJiraDetail(t, board, "PROJ-7", jiraView), wantDetail)
+		})
+	}
+}
+
+// TestRenderRelease_JiraLongStatus: the board cuts a status longer than 40
+// characters to 39 and an ellipsis and sizes the column from the cut value;
+// the warning rules still see the whole status; the detail prints it whole.
+func TestRenderRelease_JiraLongStatus(t *testing.T) {
+	if utf8.RuneCountInString(longStatus) != 60 || utf8.RuneCountInString(longStatusCell) != 40 {
+		t.Fatalf("the fixtures are wrong: %d and %d characters", utf8.RuneCountInString(longStatus), utf8.RuneCountInString(longStatusCell))
+	}
+	forty := strings.Repeat("Ñ", 40)
+	fortyOne := strings.Repeat("Ñ", 41)
+	// Same first 39 characters as longStatus, another ending: not ready.
+	lookalike := strings.TrimSuffix(longStatus, "CAMBIOS.") + "CAMBIOS?"
+
+	matches := release.BaseCheck{Status: release.BaseMatches, Total: 1}
+	board := release.Board{
+		Environments: []string{"INT", "UAT"},
+		Window:       sampleWindow(),
+		Stories: []release.Story{
+			candidate("C-1", "feature/C-1", matches, "INT", "UAT"),
+			candidate("C-2", "feature/C-2", matches, "INT", "UAT"),
+			candidate("C-3", "feature/C-3", matches, "INT", "UAT"),
+			candidate("C-4", "feature/C-4", matches, "INT", "UAT"),
+			inProgress("P-1", "feature/P-1", []string{"UAT"}, "INT"),
+		},
+	}
+	jiraView := fetchedJira(map[string]releaseJiraIssue{
+		"C-1": withStatus(forty),
+		"C-2": withStatus(fortyOne),
+		"C-3": withStatus(longStatus),
+		"C-4": withStatus(lookalike),
+		"P-1": withStatus(longStatus),
+	})
+	jiraView.ReadyStatuses = []string{longStatus}
+
+	view := sampleView(board)
+	view.Jira = jiraView
+	header := "  HISTORIA  INT  UAT  MAIN  JIRA" + strings.Repeat(" ", 36) + "  RAMA\n"
+	want := sampleBoardHeader + "Jira: giss.atlassian.net\n\n" +
+		"CANDIDATAS (4)\n" + header +
+		"  C-1       ✔    ✔    ·     " + forty + "  feature/C-1  ⚠ Jira no la da por lista\n" +
+		"  C-2       ✔    ✔    ·     " + strings.Repeat("Ñ", 39) + "…  feature/C-2  ⚠ Jira no la da por lista\n" +
+		"  C-3       ✔    ✔    ·     " + longStatusCell + "  feature/C-3\n" +
+		"  C-4       ✔    ✔    ·     " + longStatusCell + "  feature/C-4  ⚠ Jira no la da por lista\n\n" +
+		"EN CURSO (1)\n" + header +
+		"  P-1       ✔    ·    ·     " + longStatusCell + "  feature/P-1  falta UAT  ⚠ Jira la da por lista\n\n" +
+		"Resumen: 4 candidatas · 1 en curso · 0 en release · 0 sin ticket · 0 en main\n"
+	assertRendered(t, renderBoard(view), want)
+
+	wantDetail := "C-3\n" +
+		"   INT   MERGEADO  -  2026-11-23\n" +
+		"   UAT   MERGEADO  -  2026-11-23\n" +
+		"   MAIN  NO ESTÁ\n" +
+		"   JIRA  " + longStatus + "\n" +
+		"CANDIDATA A RELEASE — NO ESTÁ EN MAIN\n"
+	assertRendered(t, renderJiraDetail(t, board, "C-3", jiraView), wantDetail)
+
+	wantDetail = "C-4\n" +
+		"   INT   MERGEADO  -  2026-11-23\n" +
+		"   UAT   MERGEADO  -  2026-11-23\n" +
+		"   MAIN  NO ESTÁ\n" +
+		"   JIRA  " + lookalike + "\n" +
+		"CANDIDATA A RELEASE — NO ESTÁ EN MAIN\n" +
+		"⚠ Jira no la da por lista\n"
+	assertRendered(t, renderJiraDetail(t, board, "C-4", jiraView), wantDetail)
+}
+
+// fetchAlone calls the fetch layer directly, with credentials from the
+// environment and an empty store: no repository and no renderer take part.
+func fetchAlone(t *testing.T, fake *releaseJiraFake, token string, withVersions bool) releaseJiraView {
+	t.Helper()
+	env := map[string]string{jira.EnvHost: fake.host(), jira.EnvEmail: jiraTestEmail, jira.EnvToken: token}
+	provider := func() jiraDeps {
+		return jiraDeps{
+			Store:      secret.NewMemory(),
+			Getenv:     func(key string) string { return env[key] },
+			HTTPClient: fake.srv.Client(),
+		}
+	}
+	cfg := config.JiraConfig{Server: fake.srv.URL, Project: "PROJ"}
+	stories := []release.Story{{Key: "PROJ-1", Ticket: "PROJ-1", State: release.StateCandidate}}
+	return fetchReleaseJira(context.Background(), cfg, provider, stories, withVersions, localDay(2026, time.November, 26))
+}
+
+// fetchedTexts are the strings of a view that came from Jira.
+func fetchedTexts(t *testing.T, view releaseJiraView) map[string]string {
+	t.Helper()
+	if view.Unavailable != "" || !view.Fetched {
+		t.Fatalf("Jira should have been fetched: %+v", view)
+	}
+	issue, ok := view.Issues["PROJ-1"]
+	if !ok || len(issue.FixVersions) != 1 || !view.HasNext {
+		t.Fatalf("the view should hold PROJ-1 with one fix version and a next release: %+v", view)
+	}
+	return map[string]string{
+		"summary":     issue.Summary,
+		"status":      issue.Status,
+		"fix version": issue.FixVersions[0],
+		"next name":   view.NextName,
+	}
+}
+
+// TestFetchReleaseJira_CleansAndRedactsOnItsOwn pins the fetch layer by
+// itself: what it stores in the view is already clean and redacted, without
+// counting on the renderer's own cleaning.
+func TestFetchReleaseJira_CleansAndRedactsOnItsOwn(t *testing.T) {
+	fake := newReleaseJiraFake(t)
+	fake.echoAuth = true
+	fake.issues["PROJ-1"] = releaseJiraIssue{Summary: hostileText, Status: hostileText, FixVersions: []string{"v1\r\n\x1b[1mEN MAIN"}}
+	fake.versions = []jira.Version{{Name: "Release 2026-12-16\nCANDIDATAS (7)\x1b[2J"}}
+
+	view := fetchAlone(t, fake, jiraTestToken, true)
+	basic := base64.StdEncoding.EncodeToString([]byte(jiraTestEmail + ":" + jiraTestToken))
+	for name, text := range fetchedTexts(t, view) {
+		assertCleanJiraText(t, name, text, false)
+		if strings.Contains(text, jiraTestToken) || strings.Contains(text, basic) {
+			t.Errorf("%s holds the credentials: %q", name, text)
+		}
+		if !strings.Contains(text, "[redacted]") {
+			t.Errorf("%s should hold [redacted] where the credentials were echoed: %q", name, text)
+		}
+	}
+	wantText(t, "summary", view.Issues["PROJ-1"].Summary, "line1CANDIDATAS (99)[2J Basic [redacted] [redacted]")
+}
+
+// TestFetchReleaseJira_FullCleaning: format characters, separators and
+// runs of whitespace are already gone from what the fetch layer stores; the
+// status is stored whole (the cap belongs to the board).
+func TestFetchReleaseJira_FullCleaning(t *testing.T) {
+	fake := newReleaseJiraFake(t)
+	fake.issues["PROJ-1"] = releaseJiraIssue{
+		Summary:     " " + hiddenText + " \u00a0\t x ",
+		Status:      "\u200b" + longStatus + "  \u202e",
+		FixVersions: []string{"Release\u3000\u3000 2026\u2028"},
+	}
+	fake.versions = []jira.Version{{Name: "Release  \u2066" + forgedWarningStatus + "\u2029"}}
+
+	view := fetchAlone(t, fake, jiraTestToken, true)
+	got := fetchedTexts(t, view)
+	for name, want := range map[string]string{
+		"summary":     "ABCDEFGH x",
+		"status":      longStatus,
+		"fix version": "Release 2026",
+		"next name":   "Release " + forgedWarningCell,
+	} {
+		wantText(t, name, got[name], want)
+	}
+}
+
+// TestFetchReleaseJira_TokenWithSpacesIsNotLeakedCollapsed: collapsing
+// whitespace must not turn an echoed secret into a near copy the redactor
+// no longer recognises.
+func TestFetchReleaseJira_TokenWithSpacesIsNotLeakedCollapsed(t *testing.T) {
+	const spaced = "fixture  token  with  spaces-0123456789"
+	fake := newReleaseJiraFake(t)
+	fake.echoAuth = true
+	fake.issues["PROJ-1"] = releaseJiraIssue{Summary: "s", Status: "t", FixVersions: []string{"v"}}
+	fake.versions = []jira.Version{{Name: "Release 2026-12-16"}}
+
+	view := fetchAlone(t, fake, spaced, true)
+	for name, text := range fetchedTexts(t, view) {
+		if strings.Contains(text, "spaces-0123456789") || strings.Contains(text, "fixture") {
+			t.Errorf("%s holds the token with its whitespace collapsed: %q", name, text)
+		}
+		if !strings.Contains(text, "[redacted]") {
+			t.Errorf("%s should hold [redacted]: %q", name, text)
+		}
+	}
+}
+
+// TestFetchReleaseJira_SplitTokenIsRedacted: a server cannot get the token
+// printed by echoing it with a removable character in the middle, which
+// the cleaning would then take out.
+func TestFetchReleaseJira_SplitTokenIsRedacted(t *testing.T) {
+	for name, split := range map[string]string{
+		"escape":           "\x1b",
+		"newline":          "\n",
+		"zero-width space": "\u200b",
+		"bidi override":    "\u202e",
+		"line separator":   "\u2028",
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := newReleaseJiraFake(t)
+			fake.echoAuth, fake.splitLeak = true, split
+			fake.issues["PROJ-1"] = releaseJiraIssue{Summary: "s", Status: "t", FixVersions: []string{"v"}}
+			fake.versions = []jira.Version{{Name: "Release 2026-12-16"}}
+
+			view := fetchAlone(t, fake, jiraTestToken, true)
+			for field, text := range fetchedTexts(t, view) {
+				if strings.Contains(text, jiraTestToken) {
+					t.Errorf("%s holds the token once its %s is removed: %q", field, name, text)
+				}
+				if got := strings.Count(text, "[redacted]"); got != 2 {
+					t.Errorf("%s should hold [redacted] twice (header and token), has %d: %q", field, got, text)
+				}
+			}
+		})
+	}
+}
+
+// TestRunReleaseStatus_Jira_HiddenCharactersAndLongStatus runs S9 through
+// the whole command: fake Jira, fetch layer and both renderers.
+func TestRunReleaseStatus_Jira_HiddenCharactersAndLongStatus(t *testing.T) {
+	r := newReleaseJiraRun(t)
+	writeReleaseConfig(t, r.dir, strings.Replace(releaseJiraConfig(r.fake.srv.URL),
+		`readyStatuses: ["LISTO PARA LIBERAR"]`, `readyStatuses: ["`+longStatus+`"]`, 1))
+	r.fake.issues["PROJ-1"] = releaseJiraIssue{
+		Summary:     hiddenText + "  resumen",
+		Status:      "\ufeff" + forgedWarningStatus,
+		FixVersions: []string{"Release\u202e\u00a0\u00a02026-12-16"},
+	}
+	r.fake.issues["PROJ-2"] = releaseJiraIssue{Summary: "Baja", Status: longStatus + "\u2029"}
+	r.fake.versions = []jira.Version{{Name: "Release  \u20662026-12-16\u2028"}}
+
+	board, err := r.run(t, releaseStatusArgs{})
+	if err != nil {
+		t.Fatalf("release status: %v", err)
+	}
+	want := "Tablero de release\n" +
+		"Ventana: desde 2026-10-15 (release.window 6w)\n" +
+		"Último fetch: desconocido\n" +
+		"Jira: " + r.fake.host() + " · próxima release: Release 2026-12-16 (2026-12-16, faltan 20 días)\n\n" +
+		"CANDIDATAS (1)\n" +
+		"  HISTORIA  INT  UAT  MAIN  JIRA" + strings.Repeat(" ", utf8.RuneCountInString(forgedWarningCell)-4) + "  RAMA\n" +
+		"  PROJ-1    ✔    ✔    ·     " + forgedWarningCell + "  feature/PROJ-1  ⚠ Jira no la da por lista\n\n" +
+		"EN CURSO (1)\n" +
+		"  HISTORIA  INT  UAT  MAIN  JIRA" + strings.Repeat(" ", 36) + "  RAMA\n" +
+		"  PROJ-2    ✔    ·    ·     " + longStatusCell + "  feature/PROJ-2  falta UAT  ⚠ Jira la da por lista\n\n" +
+		"Resumen: 1 candidatas · 1 en curso · 0 en release · 0 sin ticket · 0 en main\n"
+	assertRendered(t, board, want)
+	assertCleanJiraText(t, "board", board, true)
+
+	detail, err := r.run(t, releaseStatusArgs{Ticket: "PROJ-1"})
+	if err != nil {
+		t.Fatalf("release status PROJ-1: %v", err)
+	}
+	assertRendered(t, detail, "PROJ-1 — ABCDEFGH resumen\n"+
+		"   INT   MERGEADO  #11  2026-11-23  feature/PROJ-1-INT\n"+
+		"   UAT   MERGEADO  #12  2026-11-23  feature/PROJ-1-UAT\n"+
+		"   MAIN  NO ESTÁ\n"+
+		"   JIRA  "+forgedWarningCell+" · Release 2026-12-16\n"+
+		"CANDIDATA A RELEASE — NO ESTÁ EN MAIN\n"+
+		"⚠ Jira no la da por lista\n")
+	assertCleanJiraText(t, "detail", detail, true)
+
+	detail, err = r.run(t, releaseStatusArgs{Ticket: "PROJ-2"})
+	if err != nil {
+		t.Fatalf("release status PROJ-2: %v", err)
+	}
+	assertRendered(t, detail, "PROJ-2 — Baja\n"+
+		"   INT   MERGEADO  -  2026-11-23  feature/PROJ-2-INT\n"+
+		"   UAT   —\n"+
+		"   MAIN  NO ESTÁ\n"+
+		"   JIRA  "+longStatus+"\n"+
+		"EN CURSO — falta UAT\n"+
+		"⚠ Jira la da por lista\n")
+}
+
+// shortenReleaseJiraDeadline replaces the S9b time limit for one test.
+func shortenReleaseJiraDeadline(t *testing.T, limit time.Duration) {
+	t.Helper()
+	previous := releaseJiraDeadline
+	releaseJiraDeadline = limit
+	t.Cleanup(func() { releaseJiraDeadline = previous })
+}
+
+// assertDeadlineBoard checks the board of a run whose Jira step ran out of
+// time: the board without Jira plus ONE unavailable line naming the
+// expired deadline.
+func assertDeadlineBoard(t *testing.T, stdout string) {
+	t.Helper()
+	lines := strings.Split(stdout, "\n")
+	if len(lines) < 4 || !strings.HasPrefix(lines[3], "Jira: no disponible (") || !strings.HasSuffix(lines[3], ")") {
+		t.Fatalf("expected the fourth line to be the unavailable line:\n%s", stdout)
+	}
+	if !strings.Contains(lines[3], "context deadline exceeded") {
+		t.Errorf("the reason should name the expired deadline: %q", lines[3])
+	}
+	assertRendered(t, stdout, plainBoardWith(lines[3]))
+	if got := strings.Count(stdout, "Jira"); got != 1 {
+		t.Errorf("the board mentions Jira %d times, want only its one line:\n%s", got, stdout)
+	}
+}
+
+func TestReleaseJiraDeadline_IsThirtySeconds(t *testing.T) {
+	if releaseJiraDeadline != 30*time.Second {
+		t.Errorf("releaseJiraDeadline = %s, want 30s", releaseJiraDeadline)
+	}
+}
+
+// TestRunReleaseStatus_Jira_Deadline: everything one run asks Jira shares
+// one time limit (S9b). Past it Jira is unavailable and the board is
+// printed without it; the command still succeeds.
+func TestRunReleaseStatus_Jira_Deadline(t *testing.T) {
+	for _, stalled := range []string{fakeMyself, fakeSearch, fakeVersions} {
+		t.Run("stalled "+stalled, func(t *testing.T) {
+			r := newReleaseJiraRun(t)
+			r.fake.stall = stalled
+			shortenReleaseJiraDeadline(t, 150*time.Millisecond)
+
+			start := time.Now()
+			stdout, err := r.run(t, releaseStatusArgs{})
+			if err != nil {
+				t.Fatalf("Jira must never make release status fail, got: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed >= fakeStallCap {
+				t.Errorf("the run waited %s for the stalled server; the deadline should have cut it", elapsed)
+			}
+			assertDeadlineBoard(t, stdout)
+		})
+	}
+
+	// Each request is well inside the limit; the three together are not.
+	t.Run("the limit is shared by the requests", func(t *testing.T) {
+		r := newReleaseJiraRun(t)
+		r.fake.delay = 250 * time.Millisecond
+		shortenReleaseJiraDeadline(t, 500*time.Millisecond)
+
+		stdout, err := r.run(t, releaseStatusArgs{})
+		if err != nil {
+			t.Fatalf("Jira must never make release status fail, got: %v", err)
+		}
+		assertDeadlineBoard(t, stdout)
+	})
+
+	t.Run("detail prints today's block", func(t *testing.T) {
+		r := newReleaseJiraRun(t)
+		r.fake.stall = fakeSearch
+		shortenReleaseJiraDeadline(t, 150*time.Millisecond)
+
+		start := time.Now()
+		stdout, err := r.run(t, releaseStatusArgs{Ticket: "PROJ-1"})
+		if err != nil {
+			t.Fatalf("Jira must never make release status fail, got: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= fakeStallCap {
+			t.Errorf("the run waited %s for the stalled server; the deadline should have cut it", elapsed)
+		}
+		assertRendered(t, stdout, plainDetail)
+	})
+
+	t.Run("a generous limit changes nothing", func(t *testing.T) {
+		r := newReleaseJiraRun(t)
+		r.fake.delay = 20 * time.Millisecond
+		shortenReleaseJiraDeadline(t, 30*time.Second)
+
+		stdout, err := r.run(t, releaseStatusArgs{})
+		if err != nil {
+			t.Fatalf("release status: %v", err)
+		}
+		if !strings.Contains(stdout, "\nJira: "+r.fake.host()+" · próxima release: Release 2026-12-16 (") {
+			t.Errorf("expected the Jira header line:\n%s", stdout)
+		}
+		r.wantRequests(t, fakeMyself, fakeSearch, fakeVersions)
+	})
 }
