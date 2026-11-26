@@ -1227,6 +1227,47 @@ Como desarrollador, quiero desplegar a un entorno de test (p. ej. DEV) justo des
 - Variantes: gate habilitado, produccion, rama no mapeada, run inelegible, `allowExecution: false`.
 - En CI: si.
 
+## HU-021 - Tablero de release (solo lectura)
+
+Prioridad: Media  
+Tipo: Operativa  
+Fase: Productizacion
+
+### Historia
+
+Como responsable de la release, quiero ver un resumen de las ultimas semanas con el estado de cada historia (en que ramas de entorno esta mergeada y si es candidata a release), sin reconstruirlo a mano PR por PR.
+
+### Tareas
+
+- Comando `deploydeck release status [TICKET] [--since <ventana>] [--release <rama>] [--all]`, de solo lectura: no hace fetch, no escribe en el repositorio y no crea ficheros. Solo git (`origin/<rama>`); sin `gh`, sin Jira y sin pantalla TUI.
+- Leer los hechos de los asuntos de los merge commits (`Merge pull request #N from …`, `Merge branch '…'`, `Merge remote-tracking branch 'origin/…'`) de cada rama de entorno dentro de la ventana, y de todo el historial alcanzable desde produccion.
+- Agrupar por ticket (`ticketPatterns`, sin distinguir mayusculas, normalizado: `proyecto2371` -> `PROYECTO-2371`) y asignar un unico estado: `SIN TICKET`, `EN MAIN`, `EN RELEASE`, `CANDIDATA` o `EN CURSO`.
+- Seccion opcional `release:` en `deploydeck.yaml` (`environments`, `branchPattern`, `candidateRequires`, `window`) con defaults derivados de `branches`.
+- Ventana: `--since`, si no `release.window`, si no desde que la release anterior llego a produccion (60 dias si no hay release anterior). La cabecera dice de donde sale la ventana y la hora del ultimo fetch.
+- Para cada candidata, comparar la rama base (la que no lleva sufijo de entorno) con lo mergeado en el entorno requerido usando `git cherry`, y avisar (`base ≠ UAT`, `sin rama base`, `base no comparable`) sin bloquear ni cambiar el estado.
+- Mostrar aparte, por nombre de rama, las ramas mergeadas sin ticket.
+- Con `TICKET`, imprimir el bloque de detalle de esa historia: una linea por entorno con PR, fecha y rama, y la linea de estado.
+- Documentar el comando en el README.
+
+### Criterios De Aceptacion
+
+- Dado un ticket mergeado dentro de la ventana en una rama de `candidateRequires` y ausente de produccion, cuando se ejecuta `deploydeck release status`, entonces aparece en `CANDIDATAS` con `✔` en sus entornos y su rama base en `RAMA`.
+- Dado un ticket mergeado solo en entornos no requeridos, cuando se ejecuta el comando, entonces aparece en `EN CURSO` con `falta <A>` o `falta <A> o <B>`.
+- Dado un ticket cuyo merge es alcanzable desde produccion, cuando se ejecuta el comando, entonces cuenta en `EN MAIN`, que se muestra plegada salvo con `--all`.
+- Dado `--release <rama>`, cuando el ticket esta mergeado en `origin/<produccion>..origin/<rama>`, entonces aparece en `EN RELEASE` y el tablero incorpora la columna `RELEASE`.
+- Dada una candidata cuya rama base no tiene algun commit de lo mergeado en el entorno requerido, cuando se ejecuta el comando, entonces la fila lleva `⚠ base ≠ UAT (N de M commits sin equivalente)` y sigue siendo candidata.
+- Dado un `TICKET` con datos en la ventana, cuando se ejecuta `deploydeck release status TICKET`, entonces se imprime su bloque de detalle; dado un `TICKET` sin datos, entonces el comando falla con `release status: no data for <TICKET> in the window`.
+- Dado un `--since` invalido, una configuracion sin `branches.production` o una rama de entorno que no existe en `origin`, cuando se ejecuta el comando, entonces falla con salida distinta de cero, un error con prefijo `release status: ` y sin tablero en stdout.
+- Dado cualquier resultado, cuando el comando termina, entonces las refs y el arbol de trabajo quedan intactos y no se ha hecho fetch.
+
+### Test E2E
+
+- Harness: repo git temporal con refs `origin/*` publicadas con `git update-ref` (sin remoto) y un `deploydeck.yaml` minimo.
+- Seed: una historia cherry-pickeada a `-INT` y `-UAT` y mergeada por PR en ambos entornos, otra mergeada solo en INT, y una tercera mergeada solo en una rama de release.
+- Asserta: fila candidata, fila en curso y linea de resumen del tablero; bloque de detalle de un ticket; refs y ficheros identicos antes y despues.
+- Variantes: `--since` valido e invalido, `release.window`, `--release`, `--all`, sin `branches.production`, rama de entorno inexistente en `origin`, ticket desconocido.
+- En CI: si.
+
 ## Orden De Implementacion Recomendado
 
 1. HU-001 - Validar prerequisitos locales.
@@ -1247,6 +1288,7 @@ Como desarrollador, quiero desplegar a un entorno de test (p. ej. DEV) justo des
 16. HU-017 - Limpieza de ramas y runs.
 17. HU-019 - Pipeline de release de DeployDeck.
 17b. HU-020 - Deploy a entorno sin gate desde el resultado.
+17c. HU-021 - Tablero de release (solo lectura).
 18. HU-018 - Modos standalone (futuro).
 19. HU-015 - Quick deploy opcional (futuro).
 
@@ -1274,6 +1316,7 @@ Tallas: S = 1-2 dias, M = 3-5 dias, L = 1-2 semanas (una persona, sin pulir UI m
 | HU-017 | Limpieza de ramas y runs | Productizacion | S |
 | HU-019 | Pipeline de release | Productizacion | M |
 | HU-020 | Deploy sin gate desde el resultado | Productizacion | S |
+| HU-021 | Tablero de release (solo lectura) | Productizacion | M |
 | HU-018 | Modos standalone | Futuro | M |
 | HU-015 | Quick deploy | Futuro | S |
 
@@ -1325,3 +1368,4 @@ Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de ca
 | HU-018 | temp + sgd / sf-fake / alias | modos delta y validacion standalone (futuro) | parcial |
 | HU-019 | CI + goreleaser | build/test en PR y snapshot de release | si |
 | HU-020 | fs + sf-fake | deploy desde el resultado en entorno sin gate | si |
+| HU-021 | temp | tablero de release, detalle por ticket y errores, sin escrituras | si |
