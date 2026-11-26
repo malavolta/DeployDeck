@@ -1,6 +1,6 @@
 # Tasks: Jira Auth
 
-Strict TDD: every code task is RED (failing test first) then GREEN (minimal code). Source of truth: `odd/tasks/jira-auth.md` (S1 to S9). T1 is commit `4498fa7`; T2 is the commands, the doctor check and the documentation; T3 is the independent verification.
+Strict TDD: every code task is RED (failing test first) then GREEN (minimal code). Source of truth: `odd/tasks/jira-auth.md` (S1 to S9). T1 is commit `4498fa7`; T2 is the commands, the doctor check and the documentation; T4 is the fixes from the independent verification (log entry L8); T3 is the independent verification.
 
 ## Phase 1: Configuration (S2) — T1
 
@@ -42,6 +42,16 @@ Strict TDD: every code task is RED (failing test first) then GREEN (minimal code
 - [x] 7.2 `docs/HISTORIAS.md`: HU-022 after HU-020, plus its rows in the order list, the estimate table and the e2e index.
 - [x] 7.3 `openspec/changes/jira-auth/`: proposal, design with the threat matrix, tasks and the `jira-auth` spec.
 
-## Phase 8: Verification — T3
+## Phase 8: Fixes from the independent verification (S4, S5, S5b, S6, S9) — T4
 
-- [ ] 8.1 Independent security verification of S1 to S9, a real check against `acme.atlassian.net`, and the full suite.
+- [x] 8.1 RED+GREEN (S5b): `JiraConfig.Validate()` exported from `internal/config/jira.go` (`Config.Validate` keeps calling it); `loadJiraConfig` calls it right after loading, so `jira login|logout|status` fail with `<command>: config: jira.…` before any prompt, request or store access.
+- [x] 8.2 RED+GREEN (S4): `jira.EnvHost` (`DEPLOYDECK_JIRA_HOST`); `Resolve` uses the environment only when the three variables are set and the host equals the configured server's (case-insensitive); some-but-not-all and a different host are errors; the store hint, README, HU-022 and this change's spec and design name the three variables.
+- [x] 8.3 RED+GREEN (S5): `Myself` requires a non-empty `accountId`; `ProjectVisible` refuses a key that does not match `^[A-Z][A-Z0-9_]+$` with `jira: invalid project key` and sends no request.
+- [x] 8.4 RED+GREEN (S6): `--token-stdin` with standard input a terminal reads the token through the hidden reader.
+- [x] 8.5 RED+GREEN (S9): a credential-resolution error is reported by the doctor as `Jira credentials problem: <error>`; request failures keep `could not reach Jira: <error>`.
+- [x] 8.6 RED+GREEN: the redactor also covers the JSON-escaped form of the token and of the base64 of `email:token`.
+- [x] 8.7 Probes pinning verified behavior: a failed login keeps the previous entry byte-identical; `status` never asks for the project nor prints a check mark when identity failed.
+
+## Phase 9: Verification — T3
+
+- [ ] 9.1 Independent security verification of S1 to S9, a real check against `acme.atlassian.net`, and the full suite.

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,7 +34,7 @@ const (
 // jiraNoStoreHint is written to stderr when the credential store refuses
 // the token: the environment variables are the supported way out, never a
 // file.
-const jiraNoStoreHint = "Sin almacén de credenciales disponible: usar " + jira.EnvEmail + " y " + jira.EnvToken + "."
+const jiraNoStoreHint = "Sin almacén de credenciales disponible: usar " + jira.EnvHost + ", " + jira.EnvEmail + " y " + jira.EnvToken + "."
 
 // jiraDeps is everything the jira commands touch outside the process: the
 // credential store, the environment, the network and the terminal. The
@@ -108,7 +110,8 @@ func newJiraLoginCmd(deps Deps) *cobra.Command {
 			"the Jira server of deploydeck.yaml (jira.server) and, only when Jira accepts them,\n" +
 			"keeps the token in the operating system's credential store.\n\n" +
 			"The token is typed or pasted at a hidden prompt, or read from standard input with\n" +
-			"--token-stdin. It is never taken from the command line.",
+			"--token-stdin (hidden as well when standard input is a terminal).\n" +
+			"It is never taken from the command line.",
 		Args:         jiraNoArgs("jira login: takes no arguments (the token is never passed on the command line; use the prompt or --token-stdin)"),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -183,11 +186,16 @@ type jiraLoginOptions struct {
 }
 
 // loadJiraConfig resolves dir's configuration exactly as runPrune does and
-// returns its jira section, failing when jira.server is not set. command is
-// the error prefix ("jira login", …).
+// returns its jira section. Loading does not validate, so the section is
+// validated here, before the caller prompts, sends a request or touches the
+// credential store (S5b); it then fails when jira.server is not set. command
+// is the error prefix ("jira login", …).
 func loadJiraConfig(command, dir string) (config.JiraConfig, error) {
 	_, cfg, err := resolveRoots(context.Background(), git.New(exec.NewOSRunner()), dir)
 	if err != nil {
+		return config.JiraConfig{}, fmt.Errorf("%s: %w", command, err)
+	}
+	if err := cfg.Jira.Validate(); err != nil {
 		return config.JiraConfig{}, fmt.Errorf("%s: %w", command, err)
 	}
 	if cfg.Jira.Server == "" {
@@ -223,8 +231,11 @@ func runJiraLogin(ctx context.Context, stdout, stderr io.Writer, dir string, dep
 		}
 	}
 
+	// The echoing line reader is used only for a token that is piped in.
+	// At a terminal the token is always read with echo off, --token-stdin
+	// included: typed or pasted there it would otherwise stay on screen.
 	var token string
-	if opts.TokenStdin {
+	if opts.TokenStdin && !deps.IsTerminal() {
 		token, err = readLine(deps.In)
 	} else {
 		token, err = deps.ReadSecret(jiraTokenPrompt)
@@ -449,13 +460,47 @@ func newJiraRedactor(email, token string) jiraRedactor {
 		return jiraRedactor{}
 	}
 	pair := []byte(email + ":" + token)
-	return jiraRedactor{secrets: []string{
+	plain := []string{
 		base64.StdEncoding.EncodeToString(pair),
 		base64.RawStdEncoding.EncodeToString(pair),
 		base64.URLEncoding.EncodeToString(pair),
 		base64.RawURLEncoding.EncodeToString(pair),
 		token,
-	}}
+	}
+
+	// A backend that quotes the JSON value it was given shows each secret
+	// as JSON encodes it, which differs from the plain text as soon as it
+	// has a character JSON escapes. Those forms go first: the plain token
+	// can be a substring of one of them, never the other way round.
+	var r jiraRedactor
+	for _, secret := range plain {
+		for _, escapeHTML := range []bool{true, false} {
+			if escaped := jsonEscaped(secret, escapeHTML); escaped != secret {
+				r.secrets = append(r.secrets, escaped)
+			}
+		}
+	}
+	r.secrets = append(r.secrets, plain...)
+	return r
+}
+
+// jsonEscaped returns s as a JSON string literal without the surrounding
+// quotes: what json.Marshal writes for it when escapeHTML is true (`&`, `<`
+// and `>` as \u00XX), or an encoder with HTML escaping turned off otherwise.
+func jsonEscaped(s string, escapeHTML bool) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(escapeHTML)
+	if enc.Encode(s) != nil {
+		return s
+	}
+	// Encode writes `"…"` and a newline. The quotes are sliced off, not
+	// trimmed: the literal may itself end in an escaped quote.
+	literal := strings.TrimSuffix(buf.String(), "\n")
+	if len(literal) < 2 {
+		return s
+	}
+	return literal[1 : len(literal)-1]
 }
 
 // text returns s with every form of the secret replaced.

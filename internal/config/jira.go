@@ -46,8 +46,11 @@ func (j JiraConfig) Host() string {
 	return strings.ToLower(parsed.Host)
 }
 
-// validateJira enforces the jira section's rules, only when it is present.
-func validateJira(j JiraConfig) error {
+// Validate enforces the jira section's rules, only when it is present (an
+// omitted section is valid). Config.Validate calls it, and so do the `jira`
+// commands right after loading the config, which does not validate by
+// itself.
+func (j JiraConfig) Validate() error {
 	if !j.Configured() {
 		return nil
 	}

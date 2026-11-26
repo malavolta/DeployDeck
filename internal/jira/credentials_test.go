@@ -32,6 +32,9 @@ func TestConstants(t *testing.T) {
 	if jira.KeyringService != "deploydeck-jira" {
 		t.Errorf("KeyringService = %q", jira.KeyringService)
 	}
+	if jira.EnvHost != "DEPLOYDECK_JIRA_HOST" {
+		t.Errorf("EnvHost = %q", jira.EnvHost)
+	}
 	if jira.EnvEmail != "DEPLOYDECK_JIRA_EMAIL" {
 		t.Errorf("EnvEmail = %q", jira.EnvEmail)
 	}
@@ -52,18 +55,31 @@ func TestSource_String(t *testing.T) {
 	}
 }
 
-func TestResolve_EnvironmentWhenBothSet(t *testing.T) {
-	getenv := env(map[string]string{jira.EnvEmail: testEmail, jira.EnvToken: testToken})
+// envCreds is a complete S4 environment bound to host.
+func envCreds(host string) map[string]string {
+	return map[string]string{jira.EnvHost: host, jira.EnvEmail: testEmail, jira.EnvToken: testToken}
+}
 
-	// A store that always fails proves the environment branch never reads it.
-	got, err := jira.Resolve(testHost, getenv, failingStore{err: errors.New("must not be called")})
-	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
-	}
-
+func TestResolve_EnvironmentWhenAllSetAndHostMatches(t *testing.T) {
 	want := jira.Credentials{Email: testEmail, Token: testToken, Source: jira.SourceEnvironment}
-	if got != want {
-		t.Errorf("Resolve() = %v, want %v", got, want)
+
+	for name, tt := range map[string]struct{ envHost, host string }{
+		"same host":                 {envHost: testHost, host: testHost},
+		"upper-case variable":       {envHost: "ACME.Atlassian.NET", host: testHost},
+		"upper-case configured":     {envHost: testHost, host: "ACME.ATLASSIAN.NET"},
+		"with a port":               {envHost: "jira.example.com:8443", host: "jira.example.com:8443"},
+		"with a port, other casing": {envHost: "Jira.Example.com:8443", host: "jira.example.com:8443"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A store that always fails proves the environment branch never reads it.
+			got, err := jira.Resolve(tt.host, env(envCreds(tt.envHost)), failingStore{err: errors.New("must not be called")})
+			if err != nil {
+				t.Fatalf("Resolve() error = %v", err)
+			}
+			if got != want {
+				t.Errorf("Resolve() = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -72,9 +88,8 @@ func TestResolve_EnvironmentWinsOverStore(t *testing.T) {
 	if err := jira.Save(testHost, store, "stored@example.com", "stored-token"); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
-	getenv := env(map[string]string{jira.EnvEmail: testEmail, jira.EnvToken: testToken})
 
-	got, err := jira.Resolve(testHost, getenv, store)
+	got, err := jira.Resolve(testHost, env(envCreds(testHost)), store)
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -85,12 +100,16 @@ func TestResolve_EnvironmentWinsOverStore(t *testing.T) {
 	}
 }
 
-func TestResolve_ExactlyOneEnvironmentVariableIsAnError(t *testing.T) {
-	const want = "jira: set both DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN, or neither"
+func TestResolve_PartialEnvironmentIsAnError(t *testing.T) {
+	const want = "jira: set DEPLOYDECK_JIRA_HOST, DEPLOYDECK_JIRA_EMAIL and DEPLOYDECK_JIRA_TOKEN together, or none"
 
 	for name, vars := range map[string]map[string]string{
-		"only email": {jira.EnvEmail: testEmail},
-		"only token": {jira.EnvToken: testToken},
+		"only host":       {jira.EnvHost: testHost},
+		"only email":      {jira.EnvEmail: testEmail},
+		"only token":      {jira.EnvToken: testToken},
+		"email and token": {jira.EnvEmail: testEmail, jira.EnvToken: testToken},
+		"host and token":  {jira.EnvHost: testHost, jira.EnvToken: testToken},
+		"host and email":  {jira.EnvHost: testHost, jira.EnvEmail: testEmail},
 	} {
 		t.Run(name, func(t *testing.T) {
 			// Even with a usable stored entry, a half-set environment is an error.
@@ -106,6 +125,56 @@ func TestResolve_ExactlyOneEnvironmentVariableIsAnError(t *testing.T) {
 			}
 			if got != (jira.Credentials{}) {
 				t.Errorf("Resolve() = %v, want zero Credentials", got)
+			}
+		})
+	}
+}
+
+// S4: credentials bound to one host are never handed out for another, and
+// the store entry of the configured host is not used as a fallback either.
+func TestResolve_EnvironmentHostMismatchIsAnError(t *testing.T) {
+	for name, tt := range map[string]struct{ envHost, host, want string }{
+		"another host": {
+			envHost: testHost, host: "evil.example.com",
+			want: `jira: DEPLOYDECK_JIRA_HOST is "acme.atlassian.net" but jira.server is "evil.example.com"; refusing to send the credentials`,
+		},
+		"same name, another port": {
+			envHost: testHost, host: testHost + ":8443",
+			want: `jira: DEPLOYDECK_JIRA_HOST is "acme.atlassian.net" but jira.server is "acme.atlassian.net:8443"; refusing to send the credentials`,
+		},
+		"a suffix of the configured host": {
+			envHost: "atlassian.net", host: testHost,
+			want: `jira: DEPLOYDECK_JIRA_HOST is "atlassian.net" but jira.server is "acme.atlassian.net"; refusing to send the credentials`,
+		},
+		"a URL instead of a host": {
+			envHost: "https://" + testHost, host: testHost,
+			want: `jira: DEPLOYDECK_JIRA_HOST is "https://acme.atlassian.net" but jira.server is "acme.atlassian.net"; refusing to send the credentials`,
+		},
+		"no configured host": {
+			envHost: testHost, host: "",
+			want: `jira: DEPLOYDECK_JIRA_HOST is "acme.atlassian.net" but jira.server is ""; refusing to send the credentials`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := secret.NewMemory()
+			if tt.host != "" {
+				if err := jira.Save(tt.host, store, "stored@example.com", "stored-token"); err != nil {
+					t.Fatalf("Save() error = %v", err)
+				}
+			}
+
+			got, err := jira.Resolve(tt.host, env(envCreds(tt.envHost)), store)
+
+			if err == nil || err.Error() != tt.want {
+				t.Fatalf("Resolve() error = %v, want %q", err, tt.want)
+			}
+			if got != (jira.Credentials{}) {
+				t.Errorf("Resolve() returned credentials alongside the error")
+			}
+			for _, secretText := range []string{testEmail, testToken} {
+				if strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), secretText) {
+					t.Errorf("Resolve() error contains %q", secretText)
+				}
 			}
 		})
 	}
@@ -131,8 +200,8 @@ func TestResolve_JiraAPITokenIsNotRead(t *testing.T) {
 	if asked["JIRA_API_TOKEN"] {
 		t.Errorf("Resolve() read JIRA_API_TOKEN")
 	}
-	if len(asked) != 2 || !asked[jira.EnvEmail] || !asked[jira.EnvToken] {
-		t.Errorf("Resolve() read environment variables %v, want only %s and %s", asked, jira.EnvEmail, jira.EnvToken)
+	if len(asked) != 3 || !asked[jira.EnvHost] || !asked[jira.EnvEmail] || !asked[jira.EnvToken] {
+		t.Errorf("Resolve() read environment variables %v, want only %s, %s and %s", asked, jira.EnvHost, jira.EnvEmail, jira.EnvToken)
 	}
 }
 

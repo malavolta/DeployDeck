@@ -184,6 +184,14 @@ func TestMyself_MalformedBody(t *testing.T) {
 		"not json":   "<html>login</html>",
 		"empty":      "",
 		"wrong type": `{"accountId":123,"displayName":["x"]}`,
+		// S5: a 200 is only an identity when it carries an accountId.
+		"empty object":        `{}`,
+		"null":                `null`,
+		"no accountId":        `{"displayName":"x"}`,
+		"empty accountId":     `{"accountId":"","displayName":"x"}`,
+		"null accountId":      `{"accountId":null,"displayName":"x"}`,
+		"array, not object":   `[]`,
+		"accountId elsewhere": `{"user":{"accountId":"abc"},"displayName":"x"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, _ := newJira(t, respond(http.StatusOK, body))
@@ -262,48 +270,50 @@ func TestProjectVisible_StatusMapping(t *testing.T) {
 	}
 }
 
-func TestProjectVisible_PathEscapesTheKey(t *testing.T) {
-	var paths []string
-	client, _ := newJira(t, func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.URL.EscapedPath()+"|"+r.URL.RawQuery)
-		respond(http.StatusNotFound, `{}`)(w, r)
-	})
-
-	for _, key := range []string{"A/B", "../myself", "K?x=1", "K#f", "A B"} {
-		if _, err := client.ProjectVisible(context.Background(), key); err != nil {
-			t.Fatalf("ProjectVisible(%q) error = %v", key, err)
-		}
-	}
-
-	want := []string{
-		"/rest/api/3/project/A%2FB|",
-		"/rest/api/3/project/..%2Fmyself|",
-		"/rest/api/3/project/K%3Fx=1|",
-		"/rest/api/3/project/K%23f|",
-		"/rest/api/3/project/A%20B|",
-	}
-	if strings.Join(paths, "\n") != strings.Join(want, "\n") {
-		t.Errorf("request paths =\n%s\nwant\n%s", strings.Join(paths, "\n"), strings.Join(want, "\n"))
-	}
-}
-
-func TestProjectVisible_EmptyKeySendsNothing(t *testing.T) {
+// S5: the client itself refuses anything that is not a project key, so a
+// key can never reshape the request path, and sends no request for it.
+func TestProjectVisible_InvalidKeySendsNothing(t *testing.T) {
 	var hits atomic.Int64
 	client, _ := newJira(t, func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		respond(http.StatusOK, `[]`)(w, r)
 	})
 
-	visible, err := client.ProjectVisible(context.Background(), "")
+	for _, key := range []string{
+		"", ".", "..", "a/b", "A/B", "A?x", "K?x=1", "K#f", "A B", "../myself", "proyecto", "Proyecto",
+		"A", "1ABC", "_AB", "AB-1", "ABC\n", "ABC%2F", "ÁB", "AB/",
+	} {
+		visible, err := client.ProjectVisible(context.Background(), key)
 
-	if err == nil || err.Error() != "jira: project key is required" {
-		t.Fatalf("ProjectVisible() error = %v, want %q", err, "jira: project key is required")
-	}
-	if visible {
-		t.Errorf("ProjectVisible() = true, want false")
+		if err == nil || err.Error() != "jira: invalid project key" {
+			t.Errorf("ProjectVisible(%q) error = %v, want %q", key, err, "jira: invalid project key")
+		}
+		if visible {
+			t.Errorf("ProjectVisible(%q) = true, want false", key)
+		}
 	}
 	if hits.Load() != 0 {
 		t.Errorf("server received %d requests, want 0", hits.Load())
+	}
+}
+
+// Keys of the S2 shape are sent verbatim as the last path segment.
+func TestProjectVisible_ValidKeysAreRequested(t *testing.T) {
+	var paths []string
+	client, _ := newJira(t, func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.EscapedPath()+"|"+r.URL.RawQuery)
+		respond(http.StatusNotFound, `{}`)(w, r)
+	})
+
+	for _, key := range []string{"AB", "AB_1", "PROYECTO"} {
+		if _, err := client.ProjectVisible(context.Background(), key); err != nil {
+			t.Fatalf("ProjectVisible(%q) error = %v", key, err)
+		}
+	}
+
+	want := []string{"/rest/api/3/project/AB|", "/rest/api/3/project/AB_1|", "/rest/api/3/project/PROYECTO|"}
+	if strings.Join(paths, "\n") != strings.Join(want, "\n") {
+		t.Errorf("request paths =\n%s\nwant\n%s", strings.Join(paths, "\n"), strings.Join(want, "\n"))
 	}
 }
 

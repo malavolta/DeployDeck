@@ -167,3 +167,46 @@ func TestJiraConfig_Host(t *testing.T) {
 		})
 	}
 }
+
+// JiraConfig.Validate is the section's own validator (S2), the one the
+// `jira` commands call (S5b): same rules and texts as Config.Validate.
+func TestJiraConfig_Validate(t *testing.T) {
+	tests := []struct {
+		name    string
+		jira    config.JiraConfig
+		wantErr string // "" means valid
+	}{
+		{name: "zero value (section omitted)", jira: config.JiraConfig{}},
+		{name: "valid server and project", jira: config.JiraConfig{Server: "https://acme.atlassian.net", Project: "PROYECTO"}},
+		{name: "valid server with a port", jira: config.JiraConfig{Server: "https://127.0.0.1:8443"}},
+		{name: "project without server", jira: config.JiraConfig{Project: "PROYECTO"}, wantErr: jiraServerRequired},
+		{name: "path and query", jira: config.JiraConfig{Server: "https://x.atlassian.net/evil/path?x=1"}, wantErr: fmt.Sprintf(jiraServerFormat, "https://x.atlassian.net/evil/path?x=1")},
+		{name: "http scheme", jira: config.JiraConfig{Server: "http://x.atlassian.net"}, wantErr: fmt.Sprintf(jiraServerFormat, "http://x.atlassian.net")},
+		{name: "user info", jira: config.JiraConfig{Server: "https://user:pw@x.atlassian.net"}, wantErr: fmt.Sprintf(jiraServerFormat, "https://user:pw@x.atlassian.net")},
+		{name: "lower-case project", jira: config.JiraConfig{Server: "https://x.atlassian.net", Project: "proyecto"}, wantErr: fmt.Sprintf(jiraProjectFormat, "proyecto")},
+		{name: "dot-dot project", jira: config.JiraConfig{Server: "https://x.atlassian.net", Project: ".."}, wantErr: fmt.Sprintf(jiraProjectFormat, "..")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.jira.Validate()
+
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tt.wantErr {
+				t.Fatalf("Validate() = %v, want %q", err, tt.wantErr)
+			}
+
+			// Config.Validate reports the section's error unchanged.
+			cfg := validConfig()
+			cfg.Jira = tt.jira
+			if got := cfg.Validate(); got == nil || got.Error() != tt.wantErr {
+				t.Errorf("Config.Validate() = %v, want %q", got, tt.wantErr)
+			}
+		})
+	}
+}
