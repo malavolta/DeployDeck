@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/malavolta/DeployDeck/internal/config"
@@ -72,7 +73,7 @@ func TestConfig_Validate_Jira(t *testing.T) {
 func TestConfig_Validate_NoJiraSectionStillPasses(t *testing.T) {
 	cfg := validConfig()
 
-	if cfg.Jira != (config.JiraConfig{}) {
+	if !reflect.DeepEqual(cfg.Jira, config.JiraConfig{}) {
 		t.Fatalf("validConfig().Jira = %+v, want zero value", cfg.Jira)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -92,7 +93,7 @@ branches:
 		t.Fatalf("Load() returned unexpected error: %v", err)
 	}
 
-	if cfg.Jira != (config.JiraConfig{}) {
+	if !reflect.DeepEqual(cfg.Jira, config.JiraConfig{}) {
 		t.Errorf("Jira = %+v, want zero value", cfg.Jira)
 	}
 	if cfg.Jira.Configured() {
@@ -117,7 +118,7 @@ jira:
 	}
 
 	want := config.JiraConfig{Server: "https://giss.atlassian.net", Project: "OTACUPYR"}
-	if cfg.Jira != want {
+	if !reflect.DeepEqual(cfg.Jira, want) {
 		t.Errorf("Jira = %+v, want %+v", cfg.Jira, want)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -135,6 +136,10 @@ func TestJiraConfig_Configured(t *testing.T) {
 		{name: "server only", jira: config.JiraConfig{Server: "https://x.atlassian.net"}, want: true},
 		{name: "project only", jira: config.JiraConfig{Project: "ABC"}, want: true},
 		{name: "both", jira: config.JiraConfig{Server: "https://x.atlassian.net", Project: "ABC"}, want: true},
+		{name: "readyStatuses only", jira: config.JiraConfig{ReadyStatuses: []string{"LISTO"}}, want: true},
+		{name: "doneStatuses only", jira: config.JiraConfig{DoneStatuses: []string{"COMPLETADO"}}, want: true},
+		{name: "releaseVersionPattern only", jira: config.JiraConfig{ReleaseVersionPattern: "Release *"}, want: true},
+		{name: "empty status lists are not a section", jira: config.JiraConfig{ReadyStatuses: []string{}, DoneStatuses: []string{}}, want: false},
 	}
 
 	for _, tt := range tests {
@@ -208,5 +213,120 @@ func TestJiraConfig_Validate(t *testing.T) {
 				t.Errorf("Config.Validate() = %v, want %q", got, tt.wantErr)
 			}
 		})
+	}
+}
+
+// jira-status (HU-023) S4: the three optional keys and their exact errors.
+const (
+	jiraReadyEmpty    = "config: jira.readyStatuses has an empty entry"
+	jiraDoneEmpty     = "config: jira.doneStatuses has an empty entry"
+	jiraPatternFormat = "config: jira.releaseVersionPattern %q is not a valid glob"
+)
+
+func TestJiraConfig_Validate_StatusKeys(t *testing.T) {
+	const server, project = "https://giss.atlassian.net", "OTACUPYR"
+	tests := []struct {
+		name    string
+		jira    config.JiraConfig
+		wantErr string // "" means valid
+	}{
+		{name: "all three keys", jira: config.JiraConfig{Server: server, Project: project, ReadyStatuses: []string{"LISTO PARA LIBERAR"}, DoneStatuses: []string{"COMPLETADO"}, ReleaseVersionPattern: "Release *"}},
+		{name: "several statuses", jira: config.JiraConfig{Server: server, ReadyStatuses: []string{"A", " b "}, DoneStatuses: []string{"C", "D"}}},
+		{name: "pattern with a class", jira: config.JiraConfig{Server: server, ReleaseVersionPattern: "Release [0-9]*"}},
+		{name: "preserved: server and project only", jira: config.JiraConfig{Server: server, Project: project}},
+
+		{name: "empty ready entry", jira: config.JiraConfig{Server: server, ReadyStatuses: []string{"LISTO", ""}}, wantErr: jiraReadyEmpty},
+		{name: "blank ready entry", jira: config.JiraConfig{Server: server, ReadyStatuses: []string{" \t"}}, wantErr: jiraReadyEmpty},
+		{name: "empty done entry", jira: config.JiraConfig{Server: server, DoneStatuses: []string{""}}, wantErr: jiraDoneEmpty},
+		{name: "blank done entry", jira: config.JiraConfig{Server: server, DoneStatuses: []string{"COMPLETADO", "  "}}, wantErr: jiraDoneEmpty},
+		{name: "invalid glob", jira: config.JiraConfig{Server: server, ReleaseVersionPattern: "Release [a-"}, wantErr: fmt.Sprintf(jiraPatternFormat, "Release [a-")},
+		{name: "invalid glob, trailing backslash", jira: config.JiraConfig{Server: server, ReleaseVersionPattern: "Release \\"}, wantErr: fmt.Sprintf(jiraPatternFormat, "Release \\")},
+
+		{name: "only readyStatuses", jira: config.JiraConfig{ReadyStatuses: []string{"LISTO PARA LIBERAR"}}, wantErr: jiraServerRequired},
+		{name: "only doneStatuses", jira: config.JiraConfig{DoneStatuses: []string{"COMPLETADO"}}, wantErr: jiraServerRequired},
+		{name: "only releaseVersionPattern", jira: config.JiraConfig{ReleaseVersionPattern: "Release *"}, wantErr: jiraServerRequired},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := validConfig()
+			cfg.Jira = tt.jira
+
+			for name, err := range map[string]error{"JiraConfig.Validate": tt.jira.Validate(), "Config.Validate": cfg.Validate()} {
+				if tt.wantErr == "" {
+					if err != nil {
+						t.Errorf("%s() = %v, want nil", name, err)
+					}
+					continue
+				}
+				if err == nil || err.Error() != tt.wantErr {
+					t.Errorf("%s() = %v, want %q", name, err, tt.wantErr)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_JiraSection_StatusKeysRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, `
+jira:
+  server: https://giss.atlassian.net
+  project: OTACUPYR
+  readyStatuses: ["LISTO PARA LIBERAR"]
+  doneStatuses: ["COMPLETADO"]
+  releaseVersionPattern: "Sprint *"
+`)
+
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	want := config.JiraConfig{
+		Server:                "https://giss.atlassian.net",
+		Project:               "OTACUPYR",
+		ReadyStatuses:         []string{"LISTO PARA LIBERAR"},
+		DoneStatuses:          []string{"COMPLETADO"},
+		ReleaseVersionPattern: "Sprint *",
+	}
+	if !reflect.DeepEqual(cfg.Jira, want) {
+		t.Errorf("Jira = %+v, want %+v", cfg.Jira, want)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() = %v, want nil", err)
+	}
+}
+
+// The pattern is not defaulted by Load: the default lives in the accessor.
+func TestLoad_JiraSection_OnlyReadyStatusesNeedsAServer(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir, `
+jira:
+  readyStatuses: ["LISTO PARA LIBERAR"]
+`)
+
+	cfg, err := config.Load(dir)
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if cfg.Jira.ReleaseVersionPattern != "" {
+		t.Errorf("ReleaseVersionPattern = %q, want it left empty by Load", cfg.Jira.ReleaseVersionPattern)
+	}
+	if err := cfg.Validate(); err == nil || err.Error() != jiraServerRequired {
+		t.Errorf("Validate() = %v, want %q", err, jiraServerRequired)
+	}
+}
+
+func TestJiraConfig_EffectiveReleaseVersionPattern(t *testing.T) {
+	if config.DefaultJiraReleaseVersionPattern != "Release *" {
+		t.Errorf("DefaultJiraReleaseVersionPattern = %q, want %q", config.DefaultJiraReleaseVersionPattern, "Release *")
+	}
+	if got := (config.JiraConfig{}).EffectiveReleaseVersionPattern(); got != "Release *" {
+		t.Errorf("default = %q, want %q", got, "Release *")
+	}
+	if got := (config.JiraConfig{ReleaseVersionPattern: "Sprint *"}).EffectiveReleaseVersionPattern(); got != "Sprint *" {
+		t.Errorf("explicit = %q, want %q", got, "Sprint *")
 	}
 }
