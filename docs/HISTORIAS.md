@@ -1268,6 +1268,50 @@ Como responsable de la release, quiero ver un resumen de las ultimas semanas con
 - Variantes: `--since` valido e invalido, `release.window`, `--release`, `--all`, sin `branches.production`, rama de entorno inexistente en `origin`, ticket desconocido.
 - En CI: si.
 
+## HU-022 - Autenticacion con Jira
+
+Prioridad: Media  
+Tipo: Operativa  
+Fase: Productizacion
+
+### Historia
+
+Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, pegar mi token de Jira y que quede guardado de forma segura en mi equipo (macOS, Windows o Linux), para que DeployDeck pueda hablar con Jira sin que el token acabe en un fichero, un log o el historial de la shell.
+
+### Tareas
+
+- Seccion opcional `jira` en `deploydeck.yaml` con `server` (URL `https` sin path, query ni credenciales) y `project` (clave de proyecto, opcional). El email y el token nunca van en ese fichero.
+- Guardar el token en el almacen de credenciales del sistema operativo (Keychain en macOS, Credential Manager en Windows, Secret Service en Linux): una entrada por servidor, servicio `deploydeck-jira`, cuenta = host del servidor.
+- Resolver credenciales en orden: `DEPLOYDECK_JIRA_HOST` + `DEPLOYDECK_JIRA_EMAIL` + `DEPLOYDECK_JIRA_TOKEN` (las tres o ninguna; solo se usan si `DEPLOYDECK_JIRA_HOST` coincide con el host de `jira.server`, sin distinguir mayusculas), despues el almacen del sistema. `JIRA_API_TOKEN` no se lee.
+- Cliente Jira Cloud REST v3 solo `https`, con Basic auth, timeout de 15 s, sin seguir redirecciones; la identidad se comprueba siempre con `GET /rest/api/3/myself` y el proyecto con `GET /rest/api/3/project/<clave>`.
+- `deploydeck jira login [--email <e>] [--token-stdin]`: pide email y token (token sin eco), verifica identidad y proyecto ANTES de guardar. No existe flag ni argumento que reciba el token.
+- `deploydeck jira logout`: borra la entrada del servidor configurado.
+- `deploydeck jira status`: solo lectura; muestra servidor, origen de las credenciales y el resultado de las dos comprobaciones.
+- Chequeo `Jira` en `deploydeck doctor`, informativo y nunca bloqueante.
+- Documentar en el README la seccion `jira`, los comandos, donde se guarda el token, las variables de entorno y `--token-stdin`.
+
+### Criterios De Aceptacion
+
+- Dado `jira.server` configurado y un token valido, cuando se ejecuta `deploydeck jira login` y se pegan email y token, entonces Jira los verifica, el token queda en el almacen de credenciales del sistema y se muestra servidor, usuario, `✔ Autenticado` y, si hay `jira.project`, `✔ Proyecto <CLAVE> visible`.
+- Dado un token que Jira rechaza o un proyecto que la cuenta no ve, cuando se ejecuta `jira login`, entonces falla con el motivo y no se guarda nada.
+- Dado `--token-stdin` sin `--email`, o una entrada estandar que no es un terminal sin `--token-stdin`, cuando se ejecuta `jira login`, entonces falla con un error que indica como corregirlo.
+- Dado que no hay almacen de credenciales disponible, cuando `jira login` intenta guardar, entonces falla, sugiere `DEPLOYDECK_JIRA_HOST`, `DEPLOYDECK_JIRA_EMAIL` y `DEPLOYDECK_JIRA_TOKEN` y nunca escribe el token en un fichero.
+- Dado un token guardado, cuando se ejecuta `deploydeck jira logout`, entonces se elimina la entrada; dado que no habia ninguno, entonces lo indica y termina con exit 0.
+- Dado credenciales en el almacen o en variables de entorno, cuando se ejecuta `deploydeck jira status`, entonces muestra de donde vienen y el resultado de identidad y proyecto; sin credenciales, con credenciales rechazadas o con el proyecto no visible termina con exit 1.
+- Dado solo una o dos de las tres variables de entorno definidas, cuando se resuelven las credenciales, entonces es un error y no se usa ninguna.
+- Dado las tres variables de entorno definidas y `DEPLOYDECK_JIRA_HOST` distinto del host de `jira.server`, cuando se resuelven las credenciales, entonces es un error que nombra los dos hosts, no se envia ninguna peticion y no se usa el almacen como alternativa.
+- Dado una seccion `jira` invalida en `deploydeck.yaml`, cuando se ejecuta `jira login`, `jira logout` o `jira status`, entonces falla con el error de configuracion antes de pedir nada, enviar peticiones o tocar el almacen.
+- Dado cualquier resultado del chequeo de Jira, cuando se ejecuta `deploydeck doctor`, entonces el chequeo `Jira` es OK o warning, nunca bloqueante, y se omite si `jira` no esta configurado.
+- Dado cualquier camino de estos comandos (exito, rechazo, fallo de red, fallo del almacen), entonces el token no aparece en stdout, stderr, mensajes de error, ficheros ni argumentos de proceso.
+
+### Test E2E
+
+- Harness: `deploydeck.yaml` temporal + almacen de credenciales en memoria + servidor Jira falso (`httptest` TLS) + entrada estandar y terminal falsos.
+- Seed: `jira.server` apuntando al servidor falso, con y sin `jira.project`; almacen vacio o con una entrada previa.
+- Asserta: `jira login` verifica identidad y despues proyecto, guarda la entrada `{"email","token"}` y su stdout coincide con el esperado; `jira status` informa el origen (almacen o entorno); `jira logout` borra la entrada; `doctor` incluye el chequeo `Jira` sin bloquear.
+- Variantes: 401/403 de Jira, proyecto 404, servidor caido o status inesperado, `--token-stdin` sin `--email`, stdin no terminal, email o token vacios, `jira.server` ausente, almacen que falla, solo una o dos de las tres variables de entorno, `DEPLOYDECK_JIRA_HOST` distinto del host configurado, seccion `jira` invalida, servidor que devuelve la cabecera `Authorization` en el cuerpo (el token no se filtra).
+- En CI: si (nunca toca el almacen real ni un Jira real).
+
 ## Orden De Implementacion Recomendado
 
 1. HU-001 - Validar prerequisitos locales.
@@ -1289,6 +1333,7 @@ Como responsable de la release, quiero ver un resumen de las ultimas semanas con
 17. HU-019 - Pipeline de release de DeployDeck.
 17b. HU-020 - Deploy a entorno sin gate desde el resultado.
 17c. HU-021 - Tablero de release (solo lectura).
+17d. HU-022 - Autenticacion con Jira.
 18. HU-018 - Modos standalone (futuro).
 19. HU-015 - Quick deploy opcional (futuro).
 
@@ -1317,6 +1362,7 @@ Tallas: S = 1-2 dias, M = 3-5 dias, L = 1-2 semanas (una persona, sin pulir UI m
 | HU-019 | Pipeline de release | Productizacion | M |
 | HU-020 | Deploy sin gate desde el resultado | Productizacion | S |
 | HU-021 | Tablero de release (solo lectura) | Productizacion | M |
+| HU-022 | Autenticacion con Jira | Productizacion | M |
 | HU-018 | Modos standalone | Futuro | M |
 | HU-015 | Quick deploy | Futuro | S |
 
@@ -1344,7 +1390,7 @@ Total orientativo del alcance de la epica (sin las dos historias de fase Futuro)
 
 ## Indice De Tests E2E
 
-Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de cada historia). Leyenda de harness: `temp` = repo git temporal; `sgd` = + `sfdx-git-delta` real; `sf-fake` = `exec` falso con JSON enlatado; `alias` = org real en local via `DEPLOYDECK_E2E_ORG`; `fs` = fixtures de filesystem; `gh-fake` = `gh` falso.
+Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de cada historia). Leyenda de harness: `temp` = repo git temporal; `sgd` = + `sfdx-git-delta` real; `sf-fake` = `exec` falso con JSON enlatado; `alias` = org real en local via `DEPLOYDECK_E2E_ORG`; `fs` = fixtures de filesystem; `gh-fake` = `gh` falso; `jira-fake` = servidor Jira falso (`httptest`) + almacen de credenciales en memoria.
 
 | HU | Harness | Verifica (resumen) | CI |
 | --- | --- | --- | --- |
@@ -1369,3 +1415,4 @@ Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de ca
 | HU-019 | CI + goreleaser | build/test en PR y snapshot de release | si |
 | HU-020 | fs + sf-fake | deploy desde el resultado en entorno sin gate | si |
 | HU-021 | temp | tablero de release, detalle por ticket y errores, sin escrituras | si |
+| HU-022 | fs + jira-fake | login, logout y status de Jira; chequeo no bloqueante en doctor | si |

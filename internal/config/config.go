@@ -175,6 +175,10 @@ type Config struct {
 	// through ReleaseEnvironments/ReleaseBranchPattern/
 	// ReleaseCandidateRequires. See ReleaseConfig.
 	Release ReleaseConfig `yaml:"release"`
+	// Jira points DeployDeck at a Jira Cloud site. Zero-value-safe (an
+	// omitted section means "not configured"); never holds credentials.
+	// See JiraConfig.
+	Jira JiraConfig `yaml:"jira"`
 
 	// Gates maps a branch name or glob (e.g. "Release/*") to a per-
 	// environment deploy-gate entry — mirrors Sandboxes' own keying
