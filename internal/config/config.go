@@ -169,6 +169,11 @@ type Config struct {
 	// Zero-value-safe (Enabled=false); see AIConfig.
 	AI AIConfig `yaml:"ai"`
 
+	// Jira points DeployDeck at a Jira Cloud site. Zero-value-safe (an
+	// omitted section means "not configured"); never holds credentials.
+	// See JiraConfig.
+	Jira JiraConfig `yaml:"jira"`
+
 	// Gates maps a branch name or glob (e.g. "Release/*") to a per-
 	// environment deploy-gate entry — mirrors Sandboxes' own keying
 	// convention (see GateFor). An entirely omitted section, or every entry
