@@ -1,0 +1,82 @@
+package release
+
+import (
+	"context"
+	"strings"
+)
+
+// CompareBases fills Story.Base on every StateCandidate row of board: each
+// of the row's merges into a CandidateRequires environment is compared with
+// its base branch (the remote branch named like the merge source's base
+// name, case-insensitively) through `git cherry origin/<base> M^2 M^1`.
+//
+// It never changes a state and never fails: a row none of whose merges has
+// a base branch is BaseMissing, and a comparison that cannot be made makes
+// its row BaseUnknown.
+func CompareBases(ctx context.Context, g GitReader, dir string, board *Board, facts Facts, opts Options) {
+	names := newNamer(nil, opts.Environments)
+
+	for i := range board.Stories {
+		story := &board.Stories[i]
+		if story.State != StateCandidate {
+			continue
+		}
+		story.Base = compareStory(ctx, g, dir, *story, facts.RemoteBranches, names, opts)
+	}
+}
+
+func compareStory(ctx context.Context, g GitReader, dir string, story Story, remotes []string, names namer, opts Options) BaseCheck {
+	check := BaseCheck{Status: BaseMissing}
+
+	seen := make(map[string]bool, len(opts.CandidateRequires))
+	for _, environment := range opts.CandidateRequires {
+		if seen[environment] {
+			continue
+		}
+		seen[environment] = true
+
+		for _, m := range story.Merges[environment] {
+			base, ok := remoteBranch(remotes, names.base(m.Branch))
+			if !ok {
+				continue
+			}
+			if len(m.Parents) < 2 {
+				return BaseCheck{Status: BaseUnknown}
+			}
+
+			marks, err := g.CherryLimited(ctx, dir, originPrefix+base, m.Parents[1], m.Parents[0])
+			if err != nil {
+				return BaseCheck{Status: BaseUnknown}
+			}
+
+			check.Status = BaseMatches
+			check.Total += len(marks)
+			for _, mark := range marks {
+				if mark == '+' {
+					check.Unmatched++
+				}
+			}
+		}
+	}
+
+	if check.Unmatched > 0 {
+		check.Status = BaseDiffers
+	}
+	return check
+}
+
+// remoteBranch finds name among the remote branches case-insensitively and
+// returns the remote's own spelling. An exact match wins over a
+// case-insensitive one.
+func remoteBranch(remotes []string, name string) (string, bool) {
+	found, ok := "", false
+	for _, remote := range remotes {
+		if remote == name {
+			return remote, true
+		}
+		if !ok && strings.EqualFold(remote, name) {
+			found, ok = remote, true
+		}
+	}
+	return found, ok
+}
