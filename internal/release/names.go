@@ -14,10 +14,15 @@ var undashedTicket = regexp.MustCompile(`^([A-Z]+)([0-9]+)$`)
 type namer struct {
 	tickets []*regexp.Regexp
 	suffix  *regexp.Regexp // nil when there is no environment suffix to strip
+	opts    Options
 }
 
-func newNamer(ticketPatterns, environments []string) namer {
-	return namer{tickets: compileTicketPatterns(ticketPatterns), suffix: compileSuffix(environments)}
+func newNamer(opts Options) namer {
+	return namer{
+		tickets: compileTicketPatterns(opts.TicketPatterns),
+		suffix:  compileSuffix(opts.Environments),
+		opts:    opts,
+	}
 }
 
 // compileTicketPatterns compiles patterns case-insensitively, keeping their
@@ -72,7 +77,9 @@ func (n namer) ticket(branch string) string {
 	return ""
 }
 
-func (n namer) base(branch string) string {
+// stripSuffix is the pure suffix rule of S6: branch without its trailing
+// environment suffix.
+func (n namer) stripSuffix(branch string) string {
 	if n.suffix == nil {
 		return branch
 	}
@@ -80,6 +87,70 @@ func (n namer) base(branch string) string {
 		return branch[:loc[0]]
 	}
 	return branch
+}
+
+func (n namer) isPromotion(branch string) bool {
+	return n.opts.IsPromotionBranch != nil && n.opts.IsPromotionBranch(branch)
+}
+
+// base is the base name of a merge source: the suffix rule, except that a
+// promotion branch does not carry its base in its name and is left
+// unchanged (S6b). Every base name derived from a merge source goes through
+// here.
+func (n namer) base(source string) string {
+	if n.isPromotion(source) {
+		return source
+	}
+	return n.stripSuffix(source)
+}
+
+// baseBranches returns the remote branches that can be the base branch of a
+// merge source, in the remote's own spelling.
+//
+// For a promotion branch (S6b) they are looked up by ticket: every remote
+// branch with the source's ticket that is not itself a promotion branch,
+// that the suffix rule leaves unchanged, that is not a release branch and
+// that is neither an environment nor the production branch. Any number may
+// come back; the caller decides what none and several mean.
+//
+// For any other source it is the remote branch named like its base name,
+// case-insensitively (at most one; see remoteBranch).
+func (n namer) baseBranches(source string, remotes []string) []string {
+	if !n.isPromotion(source) {
+		if branch, ok := remoteBranch(remotes, n.stripSuffix(source)); ok {
+			return []string{branch}
+		}
+		return nil
+	}
+
+	ticket := n.ticket(source)
+	if ticket == "" {
+		return nil
+	}
+
+	var candidates []string
+	for _, remote := range remotes {
+		if n.ticket(remote) != ticket ||
+			n.isPromotion(remote) ||
+			n.stripSuffix(remote) != remote ||
+			isIgnoredSource(remote, n.opts) {
+			continue
+		}
+		candidates = append(candidates, remote)
+	}
+	return candidates
+}
+
+// displayBranch is what RAMA shows for a row whose most recent merge source
+// is source: its base name, or, for a promotion branch, its unique base
+// branch; with none or several the promotion branch itself.
+func (n namer) displayBranch(source string, remotes []string) string {
+	if n.isPromotion(source) {
+		if candidates := n.baseBranches(source, remotes); len(candidates) == 1 {
+			return candidates[0]
+		}
+	}
+	return n.base(source)
 }
 
 // TicketOf returns the ticket of a source branch: the match of the first
@@ -94,6 +165,10 @@ func TicketOf(branch string, patterns []string) string {
 // ("x-UAT", "x-INT2", "x-UAT-V2" -> "x"). The suffix is built from the
 // environment names without their trailing digits and is case-insensitive.
 // A branch with no such suffix is returned unchanged.
+//
+// It is the pure suffix rule. The board does not apply it to DeployDeck's
+// own promotion branches (Options.IsPromotionBranch), whose base is looked
+// up by ticket instead.
 func BaseName(branch string, environments []string) string {
-	return namer{suffix: compileSuffix(environments)}.base(branch)
+	return namer{suffix: compileSuffix(environments)}.stripSuffix(branch)
 }

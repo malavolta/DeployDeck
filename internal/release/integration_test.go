@@ -154,3 +154,79 @@ func TestBoardAgainstRealRepository(t *testing.T) {
 		t.Errorf("PROJ-3 Base = %+v, want %+v", three.Base, want)
 	}
 }
+
+// S6b against a real repository: PROJ-4 reaches UAT through DeployDeck's
+// own promotion branch, whose commits are cherry-picked with -x from the
+// base branch. The base is found by ticket, not by name.
+func TestBoardPromotionBranchAgainstRealRepository(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: builds a real git repository")
+	}
+	if _, err := osexec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.name", "Release Board")
+	runGit(t, dir, "config", "user.email", "release-board@example.com")
+	runGit(t, dir, "config", "commit.gpgsign", "false")
+
+	commitFile(t, dir, "root.txt", "root")
+
+	// UAT diverges from main so cherry-picks never reproduce the same SHA.
+	runGit(t, dir, "checkout", "-b", "UAT")
+	commitFile(t, dir, "uat.txt", "uat only")
+
+	runGit(t, dir, "checkout", "-b", "PROJ-4-feature", "main")
+	commitFile(t, dir, "four-a.txt", "PROJ-4 work a")
+	commitFile(t, dir, "four-b.txt", "PROJ-4 work b")
+	commitFile(t, dir, "four-c.txt", "PROJ-4 work c")
+	runGit(t, dir, "checkout", "-b", "deploy/PROJ-4-to-UAT", "UAT")
+	runGit(t, dir, "cherry-pick", "-x", "main..PROJ-4-feature")
+	runGit(t, dir, "checkout", "UAT")
+	runGit(t, dir, "merge", "--no-ff", "-m", "Merge pull request #9 from acme/deploy/PROJ-4-to-UAT", "deploy/PROJ-4-to-UAT")
+
+	// Publish remote-tracking refs without a real remote.
+	for _, name := range []string{"main", "UAT", "PROJ-4-feature", "deploy/PROJ-4-to-UAT"} {
+		runGit(t, dir, "update-ref", "refs/remotes/origin/"+name, name)
+	}
+
+	opts := release.Options{
+		Environments:      []string{"UAT"},
+		Production:        "main",
+		ReleasePattern:    "Release/*",
+		CandidateRequires: []string{"UAT"},
+		TicketPatterns:    []string{`PROJ-?[0-9]+`},
+		Now:               time.Now(),
+		// The default branchFormat, "deploy/{{ticket}}-to-{{target}}".
+		IsPromotionBranch: defaultPromotionShape.MatchString,
+	}
+	ctx := context.Background()
+	var reader release.GitReader = git.New(exec.NewOSRunner())
+
+	facts, err := release.Collect(ctx, reader, dir, opts)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	board := release.Classify(facts, opts)
+	release.CompareBases(ctx, reader, dir, &board, facts, opts)
+
+	if !reflect.DeepEqual(keysOf(board.Stories), []string{"PROJ-4"}) {
+		t.Fatalf("keys = %v, want [PROJ-4]", keysOf(board.Stories))
+	}
+	four := board.Stories[0]
+	if four.State != release.StateCandidate || four.InProduction {
+		t.Errorf("PROJ-4 State/InProduction = %v/%v, want StateCandidate/false", four.State, four.InProduction)
+	}
+	if four.Branch != "PROJ-4-feature" {
+		t.Errorf("PROJ-4 Branch = %q, want PROJ-4-feature", four.Branch)
+	}
+	if merges := four.Merges["UAT"]; len(merges) != 1 || merges[0].PR != 9 || merges[0].Branch != "deploy/PROJ-4-to-UAT" {
+		t.Errorf("PROJ-4 Merges[UAT] = %+v, want the single PR 9 merge of deploy/PROJ-4-to-UAT", merges)
+	}
+	// The three cherry-picked commits, all with an equivalent in the base.
+	if want := (release.BaseCheck{Status: release.BaseMatches, Total: 3}); four.Base != want {
+		t.Errorf("PROJ-4 Base = %+v, want %+v", four.Base, want)
+	}
+}

@@ -35,6 +35,10 @@ type Options struct {
 	ReleaseBranch     string    // optional, the --release branch (no origin/ prefix)
 	Since             time.Time // zero = automatic window
 	Now               time.Time
+	// IsPromotionBranch reports whether a branch name (no origin/ prefix) is
+	// one of DeployDeck's own promotion branches, whose base is not in their
+	// name (S6b). nil means "never".
+	IsPromotionBranch func(branch string) bool
 }
 
 // Merge is one merge commit whose subject names a source branch.
@@ -113,7 +117,7 @@ type Story struct {
 	Merges       map[string][]Merge // environment -> merges inside the window, newest first
 	InProduction bool
 	InRelease    bool
-	Branch       string   // base name of the most recent merge source of the row
+	Branch       string   // base name of the most recent merge source of the row; for a promotion source, its unique base branch
 	Missing      []string // StateInProgress only: the CandidateRequires list
 	Base         BaseCheck
 }

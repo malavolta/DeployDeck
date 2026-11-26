@@ -372,6 +372,105 @@ EN RELEASE — Release/Next
 	})
 }
 
+// --- promotion branches (S6b) ------------------------------------------------
+
+// newPromotionRepo builds a real repository where PROJ-4 reaches INT (PR #8)
+// and UAT (PR #9) through DeployDeck's own promotion branches,
+// deploy/PROJ-4-to-INT and deploy/PROJ-4-to-UAT, whose commits are
+// cherry-picked with -x from the base branch PROJ-4-feature. The
+// configuration states the default branchFormat.
+func newPromotionRepo(t *testing.T, stamp time.Time) string {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("integration test: builds a real git repository")
+	}
+	if _, err := osexec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+
+	dir := t.TempDir()
+	git := func(args ...string) { t.Helper(); releaseGit(t, dir, stamp, args...) }
+	commit := func(name, message string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(message+"\n"), 0o644); err != nil {
+			t.Fatalf("writing %s: %v", name, err)
+		}
+		git("add", name)
+		git("commit", "-m", message)
+	}
+
+	git("init", "-b", "main")
+	git("config", "user.name", "Release Board")
+	git("config", "user.email", "release-board@example.com")
+	git("config", "commit.gpgsign", "false")
+	commit("root.txt", "root")
+
+	git("checkout", "-b", "INT", "main")
+	commit("int.txt", "int only")
+	git("checkout", "-b", "UAT", "main")
+	commit("uat.txt", "uat only")
+
+	git("checkout", "-b", "PROJ-4-feature", "main")
+	commit("four-a.txt", "PROJ-4 work a")
+	commit("four-b.txt", "PROJ-4 work b")
+
+	git("checkout", "-b", "deploy/PROJ-4-to-INT", "INT")
+	git("cherry-pick", "-x", "main..PROJ-4-feature")
+	git("checkout", "INT")
+	git("merge", "--no-ff", "-m", "Merge pull request #8 from acme/deploy/PROJ-4-to-INT", "deploy/PROJ-4-to-INT")
+
+	git("checkout", "-b", "deploy/PROJ-4-to-UAT", "UAT")
+	git("cherry-pick", "-x", "main..PROJ-4-feature")
+	git("checkout", "UAT")
+	git("merge", "--no-ff", "-m", "Merge pull request #9 from acme/deploy/PROJ-4-to-UAT", "deploy/PROJ-4-to-UAT")
+
+	git("checkout", "main")
+	for _, name := range []string{"main", "INT", "UAT", "PROJ-4-feature", "deploy/PROJ-4-to-INT", "deploy/PROJ-4-to-UAT"} {
+		git("update-ref", "refs/remotes/origin/"+name, name)
+	}
+
+	writeReleaseConfig(t, dir, releaseConfigBody+"branchFormat: \"deploy/{{ticket}}-to-{{target}}\"\n")
+	return dir
+}
+
+func TestReleaseStatusCmd_PromotionBranchBoard(t *testing.T) {
+	dir := newPromotionRepo(t, recentStamp())
+
+	stdout, err := executeRelease(t, dir, "release", "status")
+	if err != nil {
+		t.Fatalf("release status should succeed, got: %v", err)
+	}
+
+	// RAMA is the base branch, and the row carries no annotation at all.
+	want := "CANDIDATAS (1)\n  HISTORIA  INT  UAT  MAIN  RAMA\n  PROJ-4    ✔    ✔    ·     PROJ-4-feature\n\n" +
+		"Resumen: 1 candidatas · 0 en curso · 0 en release · 0 sin ticket · 0 en main\n"
+	if !strings.HasSuffix(stdout, want) {
+		t.Errorf("board should end with %q:\n%s", want, stdout)
+	}
+	if strings.Contains(stdout, "sin rama base") {
+		t.Errorf("the base branch exists, the board must not say `sin rama base`:\n%s", stdout)
+	}
+}
+
+func TestReleaseStatusCmd_PromotionBranchDetail(t *testing.T) {
+	stamp := recentStamp()
+	dir := newPromotionRepo(t, stamp)
+	date := stamp.Format("2006-01-02")
+
+	stdout, err := executeRelease(t, dir, "release", "status", "PROJ-4")
+	if err != nil {
+		t.Fatalf("release status PROJ-4 should succeed, got: %v", err)
+	}
+
+	// S9 prints the source branch of each merge: the promotion branches.
+	want := "PROJ-4\n" +
+		"   INT   MERGEADO  #8  " + date + "  deploy/PROJ-4-to-INT\n" +
+		"   UAT   MERGEADO  #9  " + date + "  deploy/PROJ-4-to-UAT\n" +
+		"   MAIN  NO ESTÁ\n" +
+		"CANDIDATA A RELEASE — NO ESTÁ EN MAIN\n"
+	assertRendered(t, stdout, want)
+}
+
 // --- errors (S4, S5, S9) -----------------------------------------------------
 
 func TestReleaseStatusCmd_InvalidSince(t *testing.T) {

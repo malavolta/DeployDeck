@@ -97,6 +97,12 @@ func runReleaseStatus(w io.Writer, dir string, args releaseStatusArgs, now time.
 		ReleaseBranch:     args.Release,
 		Now:               now,
 	}
+	// DeployDeck's own promotion branches do not carry their base in their
+	// name (S6b). The matcher is built for names without origin/, which is
+	// how the board sees every branch. No usable branchFormat: no predicate.
+	if matcher := git.PromotionBranchMatcher(cfg); matcher != nil {
+		opts.IsPromotionBranch = matcher.MatchString
+	}
 	if opts.Production == "" {
 		return fmt.Errorf("release status: branches.production is not configured")
 	}

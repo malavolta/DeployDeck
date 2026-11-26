@@ -7,8 +7,9 @@ import (
 
 // CompareBases fills Story.Base on every StateCandidate row of board: each
 // of the row's merges into a CandidateRequires environment is compared with
-// its base branch (the remote branch named like the merge source's base
-// name, case-insensitively). With merge commit M, Total adds the merge's
+// its base branch: the remote branch named like the merge source's base
+// name, case-insensitively, or, for a promotion branch, the single remote
+// branch of the same ticket (S6b; see namer.baseBranches). With merge commit M, Total adds the merge's
 // commits, i.e. the non-merge commits of M^1..M^2, and Unmatched adds the
 // `+` lines of `git cherry origin/<base> M^2 M^1`. The two come from
 // different commands on purpose: git cherry omits the commits the base
@@ -16,10 +17,11 @@ import (
 // in), so its line count is not the total.
 //
 // It never changes a state and never fails: a row none of whose merges has
-// a base branch is BaseMissing, and a comparison that cannot be made makes
-// its row BaseUnknown.
+// a base branch is BaseMissing, and a comparison that cannot be made, or a
+// promotion merge with several possible base branches, makes its row
+// BaseUnknown.
 func CompareBases(ctx context.Context, g GitReader, dir string, board *Board, facts Facts, opts Options) {
-	names := newNamer(nil, opts.Environments)
+	names := newNamer(opts)
 
 	for i := range board.Stories {
 		story := &board.Stories[i]
@@ -41,10 +43,14 @@ func compareStory(ctx context.Context, g GitReader, dir string, story Story, rem
 		seen[environment] = true
 
 		for _, m := range story.Merges[environment] {
-			base, ok := remoteBranch(remotes, names.base(m.Branch))
-			if !ok {
+			bases := names.baseBranches(m.Branch, remotes)
+			if len(bases) == 0 {
 				continue
 			}
+			if len(bases) > 1 {
+				return BaseCheck{Status: BaseUnknown}
+			}
+			base := bases[0]
 			if len(m.Parents) < 2 {
 				return BaseCheck{Status: BaseUnknown}
 			}
