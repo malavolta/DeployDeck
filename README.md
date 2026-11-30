@@ -12,7 +12,9 @@ Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea), Bubbles,
 
 ## The flow
 
-Each step is its own screen:
+Each step is its own screen. After you confirm the plan, DeployDeck goes
+through the screens up to the PR on its own and stops only where something
+needs you (see [Automatic promotion](#automatic-promotion)):
 
 1. **Doctor** — checks `git`, `sf`, `sfdx-git-delta`, `gh`.
 2. **Select** — suggests the ticket from your branch, discovers the commits in
@@ -146,6 +148,27 @@ gates:
 quickDeploy:
   allowExecution: false
 
+# Automatic promotion. Optional: omit the block and every key takes the
+# default below. After you confirm the plan, DeployDeck runs the rest of the
+# promotion on its own, up to the PR — see "Automatic promotion".
+automation:
+  # auto (default): continue alone after the plan. manual: wait for a key on
+  # every screen.
+  mode: auto
+  # Title of the PR the automatic flow creates. formula (default):
+  # "<ticket> - Promote changes to <target>". ai: wait for the local model's
+  # suggestion and use it, falling back to the formula title if it fails;
+  # requires ai.enabled: true.
+  prTitle: formula
+  # Checkpoints that always wait for you, even in auto. Any of: verification,
+  # package, queue, push, pr. Default: none.
+  stops: [queue]
+  # Per-target mode, keyed by branch name or glob like sandboxes and gates.
+  # An exact key wins over a glob. Only `mode` can be overridden.
+  environments:
+    "Release/*":
+      mode: manual
+
 # Local AI to draft the PR title/description. Optional: omit the block (or set
 # enabled: false) and DeployDeck runs the same. If the model is unreachable it
 # degrades silently — it never blocks the flow. Any OpenAI-compatible server
@@ -192,6 +215,8 @@ jira:
 required; `projectDir`, `gates`, `quickDeploy`, `ai` and `jira` are optional and
 default to off (`projectDir` defaults to a flat layout — see above).
 `release` is optional too; its defaults are noted in the block above.
+`automation` is optional and defaults to **on** (`mode: auto`): set
+`mode: manual` to confirm every step yourself.
 
 ## Use
 
@@ -200,6 +225,84 @@ above. To deploy: from the run history, press `x` on a validated run to open the
 deploy screen, then type `DESPLEGAR`. On a gated target, DeployDeck checks
 approvals, resolved threads, the validation comment and the signature first, and
 blocks with the list of what's missing before touching the org.
+
+### Automatic promotion
+
+By default, once you confirm the plan preview DeployDeck runs the rest of the
+promotion on its own — branch, cherry-picks, verification, delta, package,
+deploy queue, validation, push, PR — and ends on the PR URL. You still choose
+the ticket, the commits and the target. The plan preview always waits for you
+and says what confirming starts:
+
+```
+Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR.
+```
+
+**That confirmation is your consent for the push and for the PR.** Neither
+asks again unless you configure a stop.
+
+While it runs, a timeline above the screen shows where the run is
+(`[OK]` done, `[..]` running, `[--]` pending, `[!!]` waiting for you, `[XX]`
+failed):
+
+```
+  [OK] rama de promoción · [OK] cherry-picks · [OK] verificación · [OK] delta · [OK] package · [OK] cola de deploys · [..] validación · [--] push · [--] PR
+```
+
+The run stops on the existing screen, with `automático en pausa: <motivo>`,
+when something needs a person:
+
+| It stops on | When | Reason shown |
+|---|---|---|
+| Verification | the cherry-pick did not finish cleanly | `el cherry-pick no terminó limpiamente` |
+| Verification | the promotion is partial | `la promoción es parcial: revisa los ficheros marcados` |
+| Package | the package is empty | `el package está vacío` |
+| Package | it has sensitive metadata types | `el package incluye tipos sensibles` |
+| Package | it has destructive changes | `el package incluye cambios destructivos` |
+| Deploy queue | the queue query failed | `no se pudo consultar la cola de deploys` |
+| Validation result | the validation did not end in `Succeeded` (e.g. `SucceededPartial`) | `la validación no terminó en Succeeded` |
+| Push | the push failed | `el push falló` |
+| Push | the run validated nothing (a reused branch with nothing new to apply) | `esta corrida no tiene una validación exitosa` |
+| PR | `gh pr create` failed | `la creación del PR falló` |
+| Any checkpoint in `stops` | always | `parada configurada en automation.stops` |
+
+A cherry-pick conflict, a branch collision and a failed delta or validation
+stop the run on their own screens, as before.
+
+- **Continue.** Press the key the screen already offers (`enter`, or `p` on
+  the result and push screens) and the run goes on by itself. If you fix the
+  blocker in place — `r` on a failed queue query, `o` on an empty package — it
+  continues without another key. After you resolve a conflict it continues to
+  the PR.
+- **Take over.** Any back or edit key pauses the automatic run; it resumes
+  when you move forward again.
+- **Nothing is retried.** A failed push or PR waits for you.
+- **Only a clean validation is pushed.** DeployDeck pushes on its own only
+  after a validation of this run ended in `Succeeded`.
+
+What each `stops` entry means:
+
+| Entry | The run waits on | Until you press |
+|---|---|---|
+| `verification` | the post-pick verification | `enter` |
+| `package` | the package summary | `enter` |
+| `queue` | the deploy queue | `enter` |
+| `push` | the validation result, before pushing | `p` (once; the push screen does not ask again) |
+| `pr` | the PR data, after the push | `g`, then confirm |
+
+Without an authenticated `gh` the run cannot create the PR. It ends on the
+pushed branch and the compare URL and says so:
+`Entregado sin PR: gh no está autenticado; abre el PR desde la URL de comparación.`
+
+A run that you quit and resume keeps the mode it was launched in, unless the
+configuration now makes its target manual.
+
+Automatic mode ends at the PR. **The deploy stays manual**: quick deploy keeps
+its gate check and the typed `DESPLEGAR`. Re-promotion and the standalone
+delta and validation modes are step-by-step too.
+
+To go back to confirming every step, set `automation.mode: manual`, for
+everything or for some targets under `automation.environments`.
 
 ### Deploying to a test environment
 

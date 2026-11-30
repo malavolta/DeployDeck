@@ -1360,6 +1360,80 @@ Como persona que prepara una release, quiero ver en el tablero de release el est
 - Variantes: sin credenciales, 401/403 en la identidad, 500 en la busqueda, fallo en las versiones, servidor caido, variables de entorno incompletas o de otro host, `jira.project` ausente, seccion `jira` invalida, ticket de otro proyecto, nombre de rama hostil, `--all` con `EN MAIN`, detalle de un ticket que Jira no devuelve, texto remoto con caracteres de control, servidor que devuelve las credenciales en cada campo (el token no se filtra).
 - En CI: si (nunca toca el almacen real ni un Jira real).
 
+## HU-024 - Promocion Automatica Hasta La PR
+
+Prioridad: Alta  
+Tipo: Producto  
+Fase: Productizacion
+
+### Historia
+
+Como desarrollador, quiero que, despues de elegir ticket, commits y destino y confirmar el plan, DeployDeck ejecute solo todos los pasos siguientes, me vaya mostrando el estado, se detenga unicamente ante un bloqueo real (por ejemplo un conflicto) y me entregue el resultado final (la PR), sin tener que pulsar ocho confirmaciones que no deciden nada.
+
+### Tareas
+
+- Seccion opcional `automation` en `deploydeck.yaml`:
+
+```yaml
+automation:
+  mode: auto            # auto | manual
+  prTitle: formula      # formula | ai
+  stops: [queue]        # paradas fijas: verification, package, queue, push, pr
+  environments:         # por rama destino o glob, como sandboxes y gates
+    "Release/*":
+      mode: manual
+```
+
+- Defaults al cargar el fichero: `mode: auto` y `prTitle: formula`; sin `stops` ni `environments`. El modo de un destino se resuelve por clave exacta de `environments`, despues por glob y despues por el `mode` general; una entrada de `environments` solo cambia `mode`.
+- Errores de validacion: `config: automation.mode "<v>" must be auto or manual`, `config: automation.prTitle "<v>" must be formula or ai`, `config: automation.stops entry "<v>" is not a checkpoint (allowed: verification, package, queue, push, pr)`, `config: automation.environments "<k>" has mode "<v>", must be auto or manual` y `config: automation.prTitle is ai but ai is not enabled`.
+- El preview del plan sigue siendo una parada. En modo automatico muestra `Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR.`: esa confirmacion es el consentimiento para el push y para la PR.
+- Un piloto confirma por el usuario las pantallas de confirmacion pura (verificacion post-pick, resumen de package, cola de deploys, resultado de validacion, confirmacion de push y creacion de la PR) ejecutando la misma accion que su tecla. No reintenta ningun paso fallido.
+- El piloto se detiene en la pantalla existente con la linea `automático en pausa: <motivo>`. Motivos:
+  - `el cherry-pick no terminó limpiamente`
+  - `la promoción es parcial: revisa los ficheros marcados`
+  - `el package está vacío`
+  - `el package incluye tipos sensibles`
+  - `el package incluye cambios destructivos`
+  - `no se pudo consultar la cola de deploys`
+  - `la validación no terminó en Succeeded`
+  - `esta corrida no tiene una validación exitosa`
+  - `el push falló`
+  - `la creación del PR falló`
+  - `parada configurada en automation.stops`
+- Significado de cada entrada de `stops`: `verification` espera en la verificacion post-pick, `package` en el resumen de package y `queue` en la cola de deploys (las tres hasta `enter`); `push` espera en el resultado de la validacion hasta `p` (la pantalla de push ya no vuelve a preguntar); `pr` espera en los datos de la PR, tras el push, hasta `g` y su confirmacion.
+- El push automatico solo ocurre si la validacion de esta misma corrida termino en `Succeeded`. Un `SucceededPartial` o una rama reutilizada sin commits nuevos esperan al usuario.
+- Una tecla de volver o de editar pausa el piloto; la tecla de avance de la pantalla lo reanuda. Si el usuario elimina el bloqueo en la misma pantalla (`r` en la cola, `o` en un package vacio), el piloto continua solo. Tras resolver un conflicto continua hasta la PR.
+- Titulo de la PR: `formula` usa el titulo de formula y no pide sugerencia a la IA; `ai` espera la sugerencia y la usa, y si falla usa el titulo de formula.
+- Sin `gh` autenticado no se crea la PR: la corrida termina con la rama pusheada y la URL de comparacion, y la pantalla muestra `Entregado sin PR: gh no está autenticado; abre el PR desde la URL de comparación.`
+- El run guarda si se lanzo en automatico (campo opcional `auto` de `run.json`); al reanudarlo se respeta, salvo que la configuracion actual resuelva su destino a manual.
+- Vista de progreso: mientras dura una corrida automatica, desde la creacion de la rama hasta la PR, una linea de tiempo sobre la pantalla muestra los pasos `rama de promoción`, `cherry-picks`, `verificación`, `delta`, `package`, `cola de deploys`, `validación`, `push` y `PR` con su estado: `[OK]` hecho, `[..]` en curso, `[--]` pendiente, `[!!]` esperando al usuario, `[XX]` fallido.
+- Fuera de alcance: el quick deploy sigue siendo manual (gate y `DESPLEGAR` tecleado, HU-015 y HU-020); la re-promocion (HU-016) y los modos standalone (HU-018) mantienen su flujo paso a paso.
+- Documentar la seccion `automation` en el README.
+
+### Criterios De Aceptacion
+
+- Dado un `deploydeck.yaml` sin seccion `automation`, cuando se confirma el plan de una promocion limpia con `gh` autenticado, entonces DeployDeck crea la rama, aplica los picks, genera el delta, consulta la cola, valida, hace un unico push y crea una unica PR sin mas teclas, y la pantalla termina mostrando la URL de la PR.
+- Dado un destino que resuelve a automatico, cuando se muestra el preview del plan, entonces aparece la linea de consentimiento; dado un destino manual, entonces no aparece y cada pantalla espera su tecla como hasta ahora.
+- Dado `mode: manual` (general o por `environments`), cuando se recorre el flujo, entonces todas las vistas son identicas byte a byte a las anteriores a esta historia.
+- Dado cualquiera de los motivos de parada, cuando el flujo llega a esa pantalla, entonces no se ejecuta ningun comando y la vista muestra `automático en pausa: <motivo>`.
+- Dada una entrada en `stops`, cuando el flujo llega a ese punto, entonces espera con `parada configurada en automation.stops` y continua solo despues de la tecla de avance.
+- Dado un push o una creacion de PR fallidos, entonces se ejecuto exactamente un intento y el piloto espera al usuario.
+- Dada una validacion `SucceededPartial`, o una rama reutilizada sin commits nuevos, entonces no hay push hasta que el usuario pulsa `p`.
+- Dado un bloqueo de cola fallida, cuando el usuario pulsa `r` y la consulta responde bien, entonces la validacion arranca sin mas teclas.
+- Dado `prTitle: formula`, entonces no se pide ninguna sugerencia a la IA y la PR lleva el titulo de formula; dado `prTitle: ai`, entonces la PR no se crea mientras la sugerencia esta pendiente y lleva el titulo sugerido, o el de formula si la peticion falla.
+- Dado `gh` sin autenticar, entonces no se crea ninguna PR, se muestra la URL de comparacion y la linea `Entregado sin PR: …`, y el paso `PR` de la linea de tiempo queda pendiente, no fallido.
+- Dado un run guardado como automatico, cuando se reanuda, entonces sigue en automatico; si su destino ahora es manual, o el `run.json` no tiene el campo `auto`, se reanuda en manual.
+- Dada una re-promocion, un modo standalone o un quick deploy, entonces nada se confirma por el usuario aunque `mode` sea `auto`.
+- Dada una corrida automatica, cuando la validacion esta en curso, entonces la linea de tiempo muestra los seis primeros pasos con `[OK]`, `[..] validación` y los dos ultimos con `[--]`; en una corrida manual no hay linea de tiempo.
+
+### Test E2E
+
+- Harness: modelo de la TUI conducido por `Model.Update` con `git` y `gh` falsos (`exec.FakeRunner`) y generador de IA falso.
+- Seed: plan confirmado para `PROJ-1` hacia `UAT` con `automation.mode: auto`.
+- Asserta: cada punto de control avanza solo en automatico y espera en manual; numero exacto de llamadas a `git push` y `gh pr create`; titulo enviado a `gh pr create`; linea de pausa por motivo; campo `auto` del run; pasos y linea de tiempo por fase.
+- Variantes: cada motivo de parada, `stops` con `queue` y con `push`, tecla de volver, tecla de editar, bloqueo eliminado en la misma pantalla, `prTitle: ai` con exito y con fallo, `gh` sin autenticar, reanudacion con destino ahora manual, re-promocion y modos standalone, validacion de una corrida anterior en la misma sesion.
+- En CI: si.
+
 ## Orden De Implementacion Recomendado
 
 1. HU-001 - Validar prerequisitos locales.
@@ -1383,6 +1457,7 @@ Como persona que prepara una release, quiero ver en el tablero de release el est
 17c. HU-021 - Tablero de release (solo lectura).
 17d. HU-022 - Autenticacion con Jira.
 17e. HU-023 - Estado de Jira en el tablero de release.
+17f. HU-024 - Promocion automatica hasta la PR.
 18. HU-018 - Modos standalone (futuro).
 19. HU-015 - Quick deploy opcional (futuro).
 
@@ -1413,6 +1488,7 @@ Tallas: S = 1-2 dias, M = 3-5 dias, L = 1-2 semanas (una persona, sin pulir UI m
 | HU-021 | Tablero de release (solo lectura) | Productizacion | M |
 | HU-022 | Autenticacion con Jira | Productizacion | M |
 | HU-023 | Estado de Jira en el tablero de release | Productizacion | M |
+| HU-024 | Promocion automatica hasta la PR | Productizacion | M |
 | HU-018 | Modos standalone | Futuro | M |
 | HU-015 | Quick deploy | Futuro | S |
 
@@ -1467,3 +1543,4 @@ Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de ca
 | HU-021 | temp | tablero de release, detalle por ticket y errores, sin escrituras | si |
 | HU-022 | fs + jira-fake | login, logout y status de Jira; chequeo no bloqueante en doctor | si |
 | HU-023 | temp + jira-fake | estado de Jira, avisos y proxima release en el tablero; Jira nunca lo hace fallar | si |
+| HU-024 | gh-fake | piloto automatico: paradas, push y PR sin teclas, linea de tiempo | si |

@@ -367,6 +367,16 @@ minVersions:
   git: "2.30.0"
   sf: "2.0.0"
   sfdx-git-delta: "5.0.0"
+
+# Opcional. Tras confirmar el plan, el flujo de promocion avanza solo hasta
+# la PR (HU-024). Los valores por defecto son mode: auto y prTitle: formula.
+automation:
+  mode: auto            # auto | manual
+  prTitle: formula      # formula | ai (ai requiere ai.enabled: true)
+  stops: [queue]        # paradas fijas: verification, package, queue, push, pr
+  environments:         # por rama destino o glob, como sandboxes
+    "Release/*":
+      mode: manual
 ```
 
 ## Estrategia De Testing
