@@ -850,3 +850,27 @@ func TestPilot_ResumeHonorsAManualConfiguration(t *testing.T) {
 		t.Fatalf("a manual configuration must wait on the success screen, got %v", m.State())
 	}
 }
+
+// Leaving the run for the main menu ends its automatic mode: whatever the
+// user starts next (a standalone mode, a re-promotion) is not automatic.
+func TestPilot_ReturningToTheMainMenuDisarms(t *testing.T) {
+	fr := pushRunner(true)
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+	m.state = StateRunHistory
+	m, _ = press(m, "esc")
+	if m.State() != StateMainMenu {
+		t.Fatalf("esc on the run history should return to the main menu, got %v", m.State())
+	}
+
+	m.plan.PromotionBranch = pilotBranch
+	m.report = salesforce.DeployReport{Status: "Succeeded"}
+	m.state = StateSucceeded
+	m, cmd := send(m, tea.WindowSizeMsg{})
+	if m.State() != StateSucceeded {
+		t.Fatalf("a disarmed pilot must wait on the success screen, got %v", m.State())
+	}
+	drain(cmd)
+	if n := pushCalls(fr); n != 0 {
+		t.Fatalf("a disarmed pilot must not push, got %d", n)
+	}
+}

@@ -17,12 +17,18 @@ import (
 
 // View renders the update-notice banner (HU-019) followed by the current
 // screen (design's data flow: "View() = m.updateBanner() + m.viewBody()").
-// A paused automatic run adds its pause line between the two.
+// An automatic run adds its pause line and its progress timeline between the
+// two; both are empty for a manual run.
 func (m Model) View() string {
 	if m.helpOpen {
 		return m.viewHelp()
 	}
-	return m.updateBanner() + m.pauseBanner() + m.viewBody()
+	top := m.pauseBanner() + m.progressTimeline()
+	if top != "" && m.height > 0 {
+		// The body windows its lists to the height those lines leave.
+		m.height = max(1, m.height-lines(top))
+	}
+	return m.updateBanner() + top + m.viewBody()
 }
 
 // updateBanner returns the HU-019 non-blocking notice line when a newer
@@ -1049,6 +1055,7 @@ func (m Model) viewPRData() string {
 	}
 
 	// Compare-URL fallback: gh absent, present-unauthenticated or timed out.
+	b.WriteString(m.deliveredWithoutPR())
 	switch m.authState {
 	case github.AuthUnauthenticated:
 		b.WriteString("\n  gh detectado pero sin autenticar. Abre el PR en el navegador:\n")

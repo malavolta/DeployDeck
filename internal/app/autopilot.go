@@ -227,6 +227,12 @@ func (m Model) afterKey(prev Model) Model {
 		m.pilot = pilot{auto: m.pilotEligible() && m.automation().Auto}
 		return m
 	}
+	if m.state == StateMainMenu {
+		// The run is over for this session: whatever starts next (a
+		// standalone mode, a re-promotion) is not this automatic run.
+		m.pilot = pilot{}
+		return m
+	}
 	if !m.pilot.auto || from == 0 || to == 0 {
 		return m
 	}
