@@ -599,6 +599,10 @@ func (m Model) onDiscoverDone(msg discoverDoneMsg) (tea.Model, tea.Cmd) {
 func (m Model) startRePromoteInto(rec runs.Record) (tea.Model, tea.Cmd) {
 	next, ok := git.NextEnvironmentBranch(m.deps.Config, rec.Target)
 	if !ok {
+		// A normal promotion from here on: nothing of an abandoned
+		// re-promotion may bleed onto it.
+		m.sourceRunID = ""
+		m.rePromoteMissing = nil
 		m.ticket = rec.Ticket
 		m.notice = "no hay siguiente entorno configurado después de " + rec.Target + "; continúa manualmente"
 		m.prelim = preliminaryTarget(m.deps.Config)

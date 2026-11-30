@@ -287,3 +287,23 @@ func TestView_TimelineOnAResumedRunAfterAnAbandonedRePromotion(t *testing.T) {
 		t.Fatalf("an automatic run should show its timeline\n%s", m.View())
 	}
 }
+
+// No automatic view on a re-promotion to a next environment or on a
+// standalone mode started after an automatic run.
+func TestView_NoAutomaticViewOutsideAnAutomaticRun(t *testing.T) {
+	re := planPreview(autoDeps())
+	re.sourceRunID = "prior"
+	re, _ = press(re, "enter")
+	re.state = StatePackageReview
+	if re.progressTimeline() != "" || re.pauseBanner() != "" {
+		t.Fatal("a re-promotion to a next environment shows no automatic view")
+	}
+
+	au := validationEnded(t, autoDeps(), "SucceededPartial")
+	au.state = StateRunHistory
+	au, _ = press(au, "esc")
+	au.standaloneMode, au.state = "delta", StatePackageReview
+	if au.progressTimeline() != "" || au.pauseBanner() != "" {
+		t.Fatal("a standalone mode after an automatic run shows no automatic view")
+	}
+}

@@ -906,3 +906,100 @@ func TestPilot_BlockerReplacesTheStopReason(t *testing.T) {
 	}
 	requirePause(t, m, "parada configurada en automation.stops")
 }
+
+// A blocker that replaced a stop reason must not re-engage the pilot on a
+// later checkpoint: the stop was never confirmed.
+func TestPilot_StopSurvivesABlockerThatLeavesByPermissionDegrade(t *testing.T) {
+	cfg := autoConfig()
+	cfg.Automation.Stops = []string{config.CheckpointQueue}
+	fr := pushRunner(true)
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: cfg, Git: git.New(fr)})
+	m.plan.PromotionBranch = pilotBranch
+	m.state = StatePackageReview
+	m.summary = cleanSummary()
+	m, _ = press(m, "enter")
+	m, _ = send(m, queueDoneMsg{})
+	m, _ = press(m, "r")
+	m, _ = send(m, queueDoneMsg{err: errStub})
+	m, _ = press(m, "r")
+	m, _ = send(m, queueDoneMsg{err: salesforce.ErrQueuePermission})
+	m.state = StateValidationPolling
+	m.pollDeadline = m.now().Add(time.Hour)
+	m, cmd := send(m, succeededReport())
+	drain(cmd)
+	if m.State() != StateSucceeded || pushCalls(fr) != 0 {
+		t.Fatalf("the queue stop was never confirmed: state %v, pushes %d", m.State(), pushCalls(fr))
+	}
+	requirePause(t, m, "parada configurada en automation.stops")
+}
+
+// Without a configured stop, a retry that gets past the queue clears the
+// blocker and the pilot goes on.
+func TestPilot_BlockerClearedByLeavingTheScreenResumes(t *testing.T) {
+	fr := pushRunner(true)
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+	m.plan.PromotionBranch = pilotBranch
+	m.state = StatePackageReview
+	m.summary = cleanSummary()
+	m, _ = send(m, tea.WindowSizeMsg{})
+	m, _ = send(m, queueDoneMsg{err: errStub})
+	m, _ = press(m, "r")
+	m, _ = send(m, queueDoneMsg{err: salesforce.ErrQueuePermission})
+	m.state = StateValidationPolling
+	m.pollDeadline = m.now().Add(time.Hour)
+	m, _ = send(m, succeededReport())
+	if m.State() != StatePushPreparation {
+		t.Fatalf("the cleared blocker should let the pilot push, got %v", m.State())
+	}
+}
+
+// A re-promotion with no next environment is a normal promotion, also after
+// an abandoned re-promotion left its source run behind.
+func TestPilot_NoNextEnvRePromotionIsNormalAfterAnAbandonedOne(t *testing.T) {
+	m := New(Deps{Dir: "/repo", Config: autoConfig()})
+	m.sourceRunID = "int-run"
+	m.rePromoteMissing = []string{"abc"}
+	next, _ := m.startRePromoteInto(runs.Record{RunID: "uat-run", Ticket: "PROJ-1", Target: "UAT"})
+	nm := next.(Model)
+	if nm.sourceRunID != "" || nm.rePromoteMissing != nil {
+		t.Fatalf("the fallback is a normal promotion, sourceRunID = %q missing = %v", nm.sourceRunID, nm.rePromoteMissing)
+	}
+}
+
+// A step-back pause is not re-engaged by a late result.
+func TestPilot_StepBackPauseSurvivesALateQueueResult(t *testing.T) {
+	m := queueLoading(t, autoConfig())
+	m, _ = press(m, "esc")
+	m, cmd := send(m, queueDoneMsg{})
+	if cmd != nil || m.State() == StateValidationStart {
+		t.Fatalf("a step-back pause must not advance, got %v", m.State())
+	}
+	requireNoPause(t, m)
+}
+
+// The empty-package override belongs to one package, in manual mode and in
+// standalone delta too.
+func TestPackageReview_OverrideIsPerPackage(t *testing.T) {
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: testConfig()})
+	m.state = StateDeltaGeneration
+	m, _ = send(m, deltaDoneMsg{summary: delta.PackageSummary{Empty: true}})
+	m, _ = press(m, "o")
+	m, _ = press(m, "enter")
+	m, _ = press(m, "esc")
+	if m, _ = press(m, "enter"); m.State() != StateQueueReview {
+		t.Fatalf("the override holds for the same package, got %v", m.State())
+	}
+	m.state = StateDeltaGeneration
+	m, _ = send(m, deltaDoneMsg{err: errStub})
+	m, _ = send(m, deltaDoneMsg{summary: delta.PackageSummary{Empty: true}})
+	if m, _ = press(m, "enter"); m.State() != StatePackageReview {
+		t.Fatalf("a new empty package must block again, got %v", m.State())
+	}
+
+	sd := New(Deps{Dir: "/repo", Config: testConfig()})
+	sd.standaloneMode, sd.emptyConfirmed, sd.state = "delta", true, StateDeltaGeneration
+	sd, _ = send(sd, deltaDoneMsg{summary: delta.PackageSummary{Empty: true}})
+	if strings.Contains(sd.View(), "override confirmado") {
+		t.Fatal("a new standalone package must not show an old override")
+	}
+}

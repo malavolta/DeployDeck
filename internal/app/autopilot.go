@@ -38,9 +38,14 @@ type pilot struct {
 	paused bool
 	// hold is why it paused; empty when the user paused it by going back.
 	hold string
-	// blocked: it paused on a checkpoint's own blocker (not a configured
-	// stop), so it continues by itself once the user clears that blocker.
+	// blocked: a checkpoint's own blocker holds it; it continues by itself
+	// once the user clears that blocker.
 	blocked bool
+	// stopped: a configured stop holds it. Only the screen's key releases
+	// it, whatever blocker came and went meanwhile.
+	stopped bool
+	// at is the index in checkpoints of the one it paused on.
+	at int
 }
 
 func (p pilot) engaged() bool { return p.auto && !p.paused }
@@ -168,12 +173,21 @@ func (m Model) validated() bool {
 }
 
 func checkpointAt(m Model) (checkpoint, bool) {
-	for _, cp := range checkpoints {
-		if cp.at(m) {
-			return cp, true
-		}
+	if i := checkpointIndex(m); i >= 0 {
+		return checkpoints[i], true
 	}
 	return checkpoint{}, false
+}
+
+// checkpointIndex is the position in checkpoints of the one the model waits
+// on, or -1.
+func checkpointIndex(m Model) int {
+	for i, cp := range checkpoints {
+		if cp.at(m) {
+			return i
+		}
+	}
+	return -1
 }
 
 // automation is the policy of the run's target.
@@ -246,21 +260,28 @@ func (m Model) afterKey(prev Model) Model {
 	return m
 }
 
-// refreshHold keeps a paused checkpoint's reason true to the screen. A blocker
-// that appeared since the pause (a failed retry on a configured stop) becomes
-// the reason; a blocker the user cleared in place (a retried queue query, an
-// overridden empty package) re-engages the pilot.
+// refreshHold keeps a paused pilot's reason true to the screen. A blocker that
+// appeared since the pause (a failed retry on a configured stop) becomes the
+// reason. A blocker the user cleared (a retried queue query, an overridden
+// empty package) re-engages the pilot, unless a configured stop also holds
+// it: that one waits for the screen's key even if the flow has moved on.
 func (m Model) refreshHold() Model {
 	if !m.pilot.auto || !m.pilot.paused || m.pilot.hold == "" {
 		return m
 	}
-	cp, ok := checkpointAt(m)
-	if !ok {
+	i := checkpointIndex(m)
+	if i < 0 {
 		return m
 	}
-	switch reason := cp.hold(m); {
+	reason := ""
+	if i == m.pilot.at {
+		reason = checkpoints[i].hold(m)
+	}
+	switch {
 	case reason != "":
 		m.pilot.hold, m.pilot.blocked = reason, true
+	case m.pilot.stopped:
+		m.pilot.hold, m.pilot.blocked = holdConfiguredStop, false
 	case m.pilot.blocked:
 		m.pilot = pilot{auto: true}
 	}
@@ -282,17 +303,19 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	policy := m.automation()
 	cmds := []tea.Cmd{cmd}
 	for i := 0; i < maxPilotSettleSteps && m.pilot.engaged(); i++ {
-		cp, ok := checkpointAt(m)
-		if !ok {
+		at := checkpointIndex(m)
+		if at < 0 {
 			break
 		}
+		cp := checkpoints[at]
+		stopped := cp.name != "" && policy.StopsAt(cp.name)
 		// A real blocker explains the pause better than a configured stop.
 		if reason := cp.hold(m); reason != "" {
-			m.pilot = pilot{auto: true, paused: true, hold: reason, blocked: true}
+			m.pilot = pilot{auto: true, paused: true, hold: reason, blocked: true, stopped: stopped, at: at}
 			break
 		}
-		if cp.name != "" && policy.StopsAt(cp.name) {
-			m.pilot = pilot{auto: true, paused: true, hold: holdConfiguredStop}
+		if stopped {
+			m.pilot = pilot{auto: true, paused: true, hold: holdConfiguredStop, stopped: true, at: at}
 			break
 		}
 
