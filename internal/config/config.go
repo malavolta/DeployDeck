@@ -180,6 +180,11 @@ type Config struct {
 	// See JiraConfig.
 	Jira JiraConfig `yaml:"jira"`
 
+	// Automation decides whether the promotion flow advances on its own
+	// after the plan is confirmed. Load defaults it to auto; see
+	// AutomationConfig and AutomationFor.
+	Automation AutomationConfig `yaml:"automation"`
+
 	// Gates maps a branch name or glob (e.g. "Release/*") to a per-
 	// environment deploy-gate entry — mirrors Sandboxes' own keying
 	// convention (see GateFor). An entirely omitted section, or every entry

@@ -19,7 +19,9 @@ var branchFormatTokenPattern = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 // package), ProjectDir is neither absolute nor ".."-bearing, the optional
 // release section is well-formed (see validateRelease), and — when any Jira
 // field is configured — Jira.Server is a bare https URL and Jira.Project, if
-// set, looks like a project key (see JiraConfig.Validate).
+// set, looks like a project key (see JiraConfig.Validate), and the optional
+// automation section only names known modes, title sources and checkpoints
+// (see validateAutomation).
 //
 // PRECONDITION: c MUST already have been through applyDefaults, i.e.
 // produced by Load — never a bare Config{} literal. Omitting
@@ -84,6 +86,10 @@ func (c Config) Validate() error {
 	}
 
 	if err := c.Jira.Validate(); err != nil {
+		return err
+	}
+
+	if err := validateAutomation(c); err != nil {
 		return err
 	}
 
