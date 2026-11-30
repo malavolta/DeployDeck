@@ -268,6 +268,10 @@ func (m Model) refreshHold() Model {
 	switch reason := cp.hold(m); {
 	case reason != "":
 		m.pilot.hold, m.pilot.blocked = reason, true
+		if cp.name != "" && m.automation().StopsAt(cp.name) {
+			// Arrived here by message while paused: this stop counts too.
+			m.pilot.stopped = true
+		}
 	case m.pilot.stopped:
 		m.pilot.hold, m.pilot.blocked = holdConfiguredStop, false
 	case m.pilot.blocked:

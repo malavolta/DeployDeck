@@ -1030,6 +1030,12 @@ func (m Model) onDeltaDone(msg deltaDoneMsg) (tea.Model, tea.Cmd) {
 // `esc` backs out). Success stores the parsed entries and the resolved
 // own-job identity for the view's highlight + approximate position.
 func (m Model) onQueueDone(msg queueDoneMsg) (tea.Model, tea.Cmd) {
+	if m.state != StateQueueReview {
+		// A result that lands after the flow left the queue (a second
+		// retry's answer, a step back) must not pull the screen back or
+		// start the validation again.
+		return m, nil
+	}
 	m.queueLoading = false
 	m.identity = msg.identity
 	if msg.err != nil {

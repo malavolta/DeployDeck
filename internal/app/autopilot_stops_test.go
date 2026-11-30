@@ -369,3 +369,122 @@ func TestPilotStops_ManualUntouched(t *testing.T) {
 	}
 	check("p")
 }
+
+// A confirmed cancel pauses the pilot whatever Salesforce answers, and the
+// screen's own key still continues the run.
+func TestPilotStops_CancelOutcomesPauseThenKeyContinues(t *testing.T) {
+	for name, answer := range map[string]cancelDoneMsg{
+		"already terminal": {err: salesforce.ErrCancelAlreadyTerminal},
+		"generic error":    {err: errStub},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fr := pushRunner(true)
+			m := validated(t, Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+			m, _ = press(m, "c")
+			m = typeString(m, "CANCELAR")
+			m, _ = press(m, "enter")
+			m, _ = send(m, answer)
+			if m.State() != StateCancelConfirm || m.pilot.engaged() {
+				t.Fatalf("after the answer: state %v pilot %+v", m.State(), m.pilot)
+			}
+			m, _ = press(m, "esc")
+			m, cmd := send(m, reportDoneMsg{report: salesforce.DeployReport{Status: "SucceededPartial"}})
+			drain(cmd)
+			m, cmd = send(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+			drain(cmd)
+			if m.State() != StateSucceeded || pushCalls(fr) != 0 {
+				t.Fatalf("paused pilot moved on: state %v pushes %d", m.State(), pushCalls(fr))
+			}
+			requireNoPause(t, m)
+			m, cmd = press(m, "p")
+			drain(cmd)
+			if pushCalls(fr) != 1 || m.pushPhase != pushPushing {
+				t.Fatalf("p must continue the run: pushes %d phase %v", pushCalls(fr), m.pushPhase)
+			}
+		})
+	}
+
+	t.Run("canceled", func(t *testing.T) {
+		fr := pushRunner(true)
+		m := validated(t, Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+		m, _ = press(m, "c")
+		m = typeString(m, "CANCELAR")
+		m, _ = press(m, "enter")
+		m, cmd := send(m, cancelDoneMsg{})
+		drain(cmd)
+		if m.State() != StateCanceled || m.pilot.engaged() || pushCalls(fr) != 0 {
+			t.Fatalf("state %v pilot %+v pushes %d", m.State(), m.pilot, pushCalls(fr))
+		}
+	})
+}
+
+// Opening the cancel dialog and leaving it with esc cancels nothing, so the
+// run goes on.
+func TestPilotStops_DeclinedCancelKeepsTheRun(t *testing.T) {
+	fr := pushRunner(true)
+	m := validated(t, Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+	m, _ = press(m, "c")
+	m, _ = press(m, "esc")
+	m, cmd := send(m, succeededReport())
+	drain(cmd)
+	if pushCalls(fr) != 1 {
+		t.Fatalf("a declined cancel should not pause the pilot, pushes %d", pushCalls(fr))
+	}
+}
+
+// An edit key that lands on the selection ends the automatic run; a late
+// result is then handled manually, and the next plan confirmation arms again.
+func TestPilotStops_EditDisarmsLateResultStaysManualPlanRearms(t *testing.T) {
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: autoConfig()})
+	m, _ = send(m, branchCreatedMsg{})
+	m, _ = send(m, verifyDoneMsg{verification: git.PickVerification{PartialFiles: []string{"a"}}})
+	m, cmd := press(m, "e")
+	if m.State() != StateCommitSelection || m.pilot != (pilot{}) || cmd != nil {
+		t.Fatalf("e must disarm on the selection: state %v pilot %+v", m.State(), m.pilot)
+	}
+	m, cmd = send(m, deltaDoneMsg{summary: cleanSummary()})
+	if m.State() != StatePackageReview || cmd != nil {
+		t.Fatalf("a late result must wait for the user: state %v cmd %v", m.State(), cmd != nil)
+	}
+	requireNoPause(t, m)
+	m.state = StatePlanPreview
+	m, _ = press(m, "enter")
+	if m.pilot != (pilot{auto: true}) {
+		t.Fatalf("the plan confirmation must arm again, pilot %+v", m.pilot)
+	}
+}
+
+// Recreating the branch on a collision is a forward choice: the run stays
+// automatic.
+func TestPilotStops_RecreateOnCollisionStaysAutomatic(t *testing.T) {
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: autoConfig()})
+	m, _ = send(m, branchCreatedMsg{err: git.ErrPromotionBranchExists})
+	m, _ = press(m, "d")
+	if m.State() != StateBranchCreation || !m.pilot.engaged() {
+		t.Fatalf("state %v pilot %+v", m.State(), m.pilot)
+	}
+	m, _ = send(m, branchCreatedMsg{})
+	m, _ = send(m, verifyDoneMsg{})
+	if m.State() != StateDeltaGeneration {
+		t.Fatalf("the pilot should continue, got %v", m.State())
+	}
+}
+
+// A second queue result must not make the pilot launch a second validation.
+func TestPilotStops_LateQueueResultDoesNotValidateTwice(t *testing.T) {
+	m, _ := send(queueLoading(t, autoConfig()), queueDoneMsg{err: errStub})
+	m, _ = press(m, "r")
+	m, _ = press(m, "r")
+	m, cmd := send(m, queueDoneMsg{})
+	if m.State() != StateValidationStart || cmd == nil {
+		t.Fatalf("the first result should start the validation, got %v", m.State())
+	}
+	m, cmd = send(m, queueDoneMsg{})
+	if m.State() != StateValidationStart || cmd != nil {
+		t.Fatalf("the second queue result must be dropped (state %v)", m.State())
+	}
+	m, cmd = send(m, queueDoneMsg{err: salesforce.ErrQueuePermission})
+	if m.State() != StateValidationStart || cmd != nil {
+		t.Fatalf("a late permission error must be dropped too (state %v)", m.State())
+	}
+}
