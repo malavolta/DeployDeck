@@ -246,13 +246,22 @@ func (m Model) afterKey(prev Model) Model {
 	return m
 }
 
-// unblocked re-engages a pilot whose blocker the user cleared in place (a
-// retried queue query, an overridden empty package).
-func (m Model) unblocked() Model {
-	if !m.pilot.auto || !m.pilot.paused || !m.pilot.blocked {
+// refreshHold keeps a paused checkpoint's reason true to the screen. A blocker
+// that appeared since the pause (a failed retry on a configured stop) becomes
+// the reason; a blocker the user cleared in place (a retried queue query, an
+// overridden empty package) re-engages the pilot.
+func (m Model) refreshHold() Model {
+	if !m.pilot.auto || !m.pilot.paused || m.pilot.hold == "" {
 		return m
 	}
-	if cp, ok := checkpointAt(m); ok && cp.hold(m) == "" {
+	cp, ok := checkpointAt(m)
+	if !ok {
+		return m
+	}
+	switch reason := cp.hold(m); {
+	case reason != "":
+		m.pilot.hold, m.pilot.blocked = reason, true
+	case m.pilot.blocked:
 		m.pilot = pilot{auto: true}
 	}
 	return m
@@ -265,7 +274,7 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	if _, ok := msg.(tea.KeyMsg); ok {
 		m = m.afterKey(prev)
 	}
-	m = m.unblocked()
+	m = m.refreshHold()
 	if !m.pilot.engaged() {
 		return m, cmd
 	}

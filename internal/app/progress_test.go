@@ -263,3 +263,27 @@ func TestView_DeliveredWithoutPR(t *testing.T) {
 		t.Fatalf("a run with a PR was not delivered without one\n%s", v)
 	}
 }
+
+// The success screen of a run that validated nothing (the user stepped back
+// from the push of a reused branch) must not show a validation as done.
+func TestProgressSteps_UnvalidatedSuccessScreenDoesNotClaimAValidation(t *testing.T) {
+	m := confirmPlan(t, autoDeps())
+	m.plan.PromotionBranch = pilotBranch
+	m.state = StateSucceeded
+	steps := progressSteps(m)
+	for i := stepVerification; i <= stepValidation; i++ {
+		if steps[i].status != stepPending {
+			t.Errorf("step %q = %v, want pending", steps[i].label, steps[i].status)
+		}
+	}
+}
+
+// A resumed automatic run keeps its timeline even when an abandoned
+// re-promotion left its source run behind in the session.
+func TestView_TimelineOnAResumedRunAfterAnAbandonedRePromotion(t *testing.T) {
+	m := validationEnded(t, autoDeps(), "Succeeded")
+	m.sourceRunID = "earlier-run"
+	if !strings.Contains(m.View(), "validación") {
+		t.Fatalf("an automatic run should show its timeline\n%s", m.View())
+	}
+}

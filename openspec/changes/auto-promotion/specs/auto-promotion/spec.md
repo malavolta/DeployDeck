@@ -47,7 +47,7 @@ Validation SHALL fail with exactly these texts:
 
 ### Requirement: Automatic Run Starts At The Plan Confirmation
 
-The plan preview SHALL always wait for the user. Confirming it SHALL launch the run in automatic mode when, and only when, the run is a normal ticket promotion (not a re-promotion and not a standalone mode) and its target resolves to automatic. When that holds, the plan preview SHALL show `Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR.` before its footer. That confirmation SHALL be the user's consent for the push and for the PR creation of the run.
+The plan preview SHALL always wait for the user. Confirming it SHALL launch the run in automatic mode when, and only when, the run is a normal ticket promotion (not a re-promotion and not a standalone mode) and its target resolves to automatic. A re-promotion requested on a run with no next environment falls back to the normal promotion flow and SHALL count as a normal promotion. When that holds, the plan preview SHALL show `Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR.` before its footer. That confirmation SHALL be the user's consent for the push and for the PR creation of the run.
 
 #### Scenario: Confirming the plan launches an automatic run
 - GIVEN the plan preview of a promotion whose target resolves to automatic
@@ -176,11 +176,13 @@ A checkpoint named in `automation.stops` SHALL always pause the pilot with the r
 
 ### Requirement: Pause And Re-Engage
 
-A key that moves the flow back (back or edit) SHALL pause the pilot. A key that moves the flow forward SHALL re-engage it, so the advance key of the screen it paused on resumes the automatic run. Screens outside the flow from selection to the PR SHALL NOT change the pause state.
+A key that moves the flow back (back or edit) SHALL pause the pilot. A key that moves the flow forward SHALL re-engage it, so the advance key of the screen it paused on resumes the automatic run. Screens outside the flow from selection to the PR SHALL NOT change the pause state, with two exceptions: returning to the main menu SHALL end the automatic run, and resuming a run from the run history SHALL set the pilot from that run's record and the current configuration.
 
 While the pilot is paused with a reason and the flow is on a checkpoint, the view SHALL show `automático en pausa: <motivo>`. A pause caused by the user's own back or edit key SHALL show no line.
 
-When the pilot paused on a checkpoint's hold and the user clears that blocker on the same screen (a retried queue query that succeeds, `o` on an empty package), the pilot SHALL continue by itself. A configured stop SHALL wait for the screen's advance key.
+When the pilot paused on a checkpoint's hold and the user clears that blocker on the same screen (a retried queue query that succeeds, `o` on an empty package), the pilot SHALL continue by itself. A configured stop SHALL wait for the screen's advance key. When a blocker appears on a screen paused by a configured stop (a retried queue query that fails), the blocker SHALL become the reason shown; once it clears, the configured stop SHALL still wait for its key.
+
+The empty-package override SHALL apply only to the package it was given for: every newly generated package SHALL start not overridden.
 
 #### Scenario: A back key pauses
 - GIVEN an automatic run on the push confirmation
@@ -280,7 +282,7 @@ The current step and its status SHALL be:
 | Pushing | push | running |
 | After the push | PR | every step done when the PR URL exists; failed after a failed creation; pending without an authenticated `gh`; else held while paused; else running |
 
-On the push screens of a run with no successful validation, `verificación`, `delta`, `package`, `cola de deploys` and `validación` SHALL be pending, not done.
+On the success screen and the push screens of a run with no successful validation, `verificación`, `delta`, `package`, `cola de deploys` and `validación` SHALL be pending, not done.
 
 #### Scenario: Verification held
 - GIVEN an automatic run paused on the pick verification
@@ -304,7 +306,7 @@ On the push screens of a run with no successful validation, `verificación`, `de
 
 ### Requirement: Out Of Scope Stays Manual
 
-Automatic mode SHALL end at the PR. Quick deploy SHALL keep its gate check and its typed `DESPLEGAR` confirmation in every mode, and SHALL NOT be a checkpoint. Re-promotion and the standalone modes SHALL keep their step-by-step flow.
+Automatic mode SHALL end at the PR. Quick deploy SHALL keep its gate check and its typed `DESPLEGAR` confirmation in every mode, and SHALL NOT be a checkpoint. Re-promotion to a next environment and the standalone modes SHALL keep their step-by-step flow.
 
 #### Scenario: Quick deploy is never automatic
 - GIVEN an automatic run on an ungated target

@@ -993,6 +993,9 @@ func (m Model) onDeltaDone(msg deltaDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.deltaErr = nil
+	// A new package is a new decision: an override given to an earlier empty
+	// one does not carry over.
+	m.emptyConfirmed = false
 	m.deltaResult = msg.result
 	m.summary = msg.summary
 	m.plan = git.RegisterDeltaArtifacts(m.plan, msg.result.PackageXMLPath, msg.result.DestructiveChangesPath)

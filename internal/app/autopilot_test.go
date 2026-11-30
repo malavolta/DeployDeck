@@ -874,3 +874,35 @@ func TestPilot_ReturningToTheMainMenuDisarms(t *testing.T) {
 		t.Fatalf("a disarmed pilot must not push, got %d", n)
 	}
 }
+
+// An override given to one empty package says nothing about the next one.
+func TestPilot_EmptyPackageOverrideDoesNotCarryOver(t *testing.T) {
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: autoConfig()})
+	m.emptyConfirmed = true // overridden for an earlier package of this session
+	m.state = StateDeltaGeneration
+	m, _ = send(m, deltaDoneMsg{summary: delta.PackageSummary{Empty: true}})
+	if m.State() != StatePackageReview {
+		t.Fatalf("a new empty package should hold on StatePackageReview, got %v", m.State())
+	}
+	requirePause(t, m, "el package está vacío")
+}
+
+// A blocker that appears on a screen paused by a configured stop replaces the
+// stop as the reason shown; once it clears, the stop still waits for its key.
+func TestPilot_BlockerReplacesTheStopReason(t *testing.T) {
+	cfg := autoConfig()
+	cfg.Automation.Stops = []string{config.CheckpointQueue}
+	m, _ := send(queueLoading(t, cfg), queueDoneMsg{})
+	requirePause(t, m, "parada configurada en automation.stops")
+
+	m, _ = press(m, "r")
+	m, _ = send(m, queueDoneMsg{err: errStub})
+	requirePause(t, m, "no se pudo consultar la cola de deploys")
+
+	m, _ = press(m, "r")
+	m, cmd := send(m, queueDoneMsg{})
+	if m.State() != StateQueueReview || cmd != nil {
+		t.Fatalf("the configured stop must still wait after the retry, got %v", m.State())
+	}
+	requirePause(t, m, "parada configurada en automation.stops")
+}

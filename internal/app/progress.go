@@ -81,9 +81,10 @@ func progressSteps(m Model) []progressStep {
 			steps[i].status = status
 		}
 	}
-	if m.state == StatePushPreparation && !m.validated() {
+	if (m.state == StatePushPreparation || m.state == StateSucceeded) && !m.validated() {
 		// Reusing a branch with nothing new to apply goes straight to the
-		// push: this run verified, packaged and validated nothing.
+		// push (and back to the success screen on esc): this run verified,
+		// packaged and validated nothing.
 		for i := stepVerification; i <= stepValidation; i++ {
 			steps[i].status = stepPending
 		}
@@ -155,11 +156,11 @@ func progressCurrent(m Model) (step int, status stepStatus, ok bool) {
 	return 0, stepPending, false
 }
 
-// automaticRun reports whether the run on screen was launched in automatic
-// mode. The eligibility check keeps a re-promotion or a standalone mode
-// started later in the same session from inheriting the previous run's view.
+// automaticRun reports whether the run on screen is automatic. The pilot is
+// re-decided at every plan confirmation and resume and cleared at the main
+// menu, so its own flag is the whole answer.
 func (m Model) automaticRun() bool {
-	return m.pilot.auto && m.pilotEligible()
+	return m.pilot.auto
 }
 
 // stepMark is the status token of a step, in the screens' own vocabulary.
