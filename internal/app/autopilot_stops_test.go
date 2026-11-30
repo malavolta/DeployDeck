@@ -488,3 +488,89 @@ func TestPilotStops_LateQueueResultDoesNotValidateTwice(t *testing.T) {
 		t.Fatalf("a late permission error must be dropped too (state %v)", m.State())
 	}
 }
+
+// A queue answer that lands after enter was pressed on the loading queue
+// review is dropped: one validation, whatever the answer and the mode.
+func TestQueue_EnterWhileLoadingDropsLateResult(t *testing.T) {
+	for name, cfg := range map[string]config.Config{"manual": testConfig(), "auto": autoConfig(), "stop": stopCfg(config.CheckpointQueue)} {
+		for rn, late := range map[string]queueDoneMsg{"ok": {}, "err": {err: errStub}, "perm": {err: salesforce.ErrQueuePermission}} {
+			t.Run(name+"/"+rn, func(t *testing.T) {
+				m, cmd := press(queueLoading(t, cfg), "enter")
+				if m.State() != StateValidationStart || cmd == nil {
+					t.Fatalf("enter while loading must start the validation, got %v", m.State())
+				}
+				m, cmd = send(m, late)
+				if m.State() != StateValidationStart || cmd != nil {
+					t.Fatalf("late result must be dropped: state %v cmd %v", m.State(), cmd != nil)
+				}
+			})
+		}
+	}
+}
+
+// esc while loading: the late answer neither pulls the screen back nor
+// validates, and the next enter gets its own answer.
+func TestQueue_EscWhileLoadingDropsLateResult(t *testing.T) {
+	for name, cfg := range map[string]config.Config{"manual": testConfig(), "auto": autoConfig()} {
+		for rn, late := range map[string]queueDoneMsg{"ok": {}, "err": {err: errStub}, "perm": {err: salesforce.ErrQueuePermission}} {
+			t.Run(name+"/"+rn, func(t *testing.T) {
+				m, _ := press(queueLoading(t, cfg), "esc")
+				m, cmd := send(m, late)
+				if m.State() != StatePackageReview || cmd != nil {
+					t.Fatalf("late result after esc: state %v cmd %v", m.State(), cmd != nil)
+				}
+				m, cmd = press(m, "enter")
+				if m.State() != StateQueueReview || !m.queueLoading || cmd == nil {
+					t.Fatalf("enter must query again, got %v", m.State())
+				}
+				m, _ = send(m, queueDoneMsg{})
+				if m.queueLoading {
+					t.Fatal("queueLoading left true")
+				}
+				want := StateQueueReview
+				if name == "auto" {
+					want = StateValidationStart
+				}
+				if m.State() != want {
+					t.Fatalf("got %v, want %v", m.State(), want)
+				}
+			})
+		}
+	}
+}
+
+// Without a configured stop on the queue, a cleared blocker resumes; a stop
+// elsewhere does not hold the queue.
+func TestPilotStops_ClearedBlockerWithoutStopResumes(t *testing.T) {
+	for _, cfg := range []config.Config{autoConfig(), stopCfg(config.CheckpointPush)} {
+		m, _ := send(queueLoading(t, cfg), queueDoneMsg{err: errStub})
+		requirePause(t, m, holdQueueFailed)
+		m, _ = press(m, "r")
+		m, cmd := send(m, queueDoneMsg{})
+		if m.State() != StateValidationStart || cmd == nil || m.pilot.stopped {
+			t.Fatalf("state %v pilot %+v", m.State(), m.pilot)
+		}
+	}
+}
+
+// Paused with a reason, a late delta lands an empty package on a package
+// stop: the override does not release it, enter does.
+func TestPilotStops_ArrivedByMessageAtStop(t *testing.T) {
+	m := confirmPlan(t, Deps{Dir: "/repo", Config: stopCfg(config.CheckpointPackage)})
+	m, _ = send(m, branchCreatedMsg{})
+	m, _ = send(m, verifyDoneMsg{verification: git.PickVerification{PartialFiles: []string{"a"}}})
+	m, _ = send(m, deltaDoneMsg{summary: delta.PackageSummary{Empty: true}})
+	requirePause(t, m, holdEmptyPackage)
+	if !m.pilot.stopped {
+		t.Fatalf("the stop must be recorded, pilot %+v", m.pilot)
+	}
+	m, cmd := press(m, "o")
+	if m.State() != StatePackageReview || cmd != nil {
+		t.Fatalf("o must not release the stop, got %v", m.State())
+	}
+	requirePause(t, m, holdConfiguredStop)
+	m, _ = press(m, "enter")
+	if m.State() != StateQueueReview || !m.pilot.engaged() {
+		t.Fatalf("enter must release: %v %+v", m.State(), m.pilot)
+	}
+}
