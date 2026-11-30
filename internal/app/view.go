@@ -17,11 +17,12 @@ import (
 
 // View renders the update-notice banner (HU-019) followed by the current
 // screen (design's data flow: "View() = m.updateBanner() + m.viewBody()").
+// A paused automatic run adds its pause line between the two.
 func (m Model) View() string {
 	if m.helpOpen {
 		return m.viewHelp()
 	}
-	return m.updateBanner() + m.viewBody()
+	return m.updateBanner() + m.pauseBanner() + m.viewBody()
 }
 
 // updateBanner returns the HU-019 non-blocking notice line when a newer
@@ -487,6 +488,7 @@ func (m Model) viewPlanPreview() string {
 		// shape — "shown == executed".
 		b.WriteString("  git cherry-pick -x " + c.ShortSHA + "\n")
 	}
+	b.WriteString(m.planConsent())
 	b.WriteString(m.footerLine())
 	return b.String()
 }
