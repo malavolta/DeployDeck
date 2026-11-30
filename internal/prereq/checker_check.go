@@ -11,7 +11,7 @@ const nameGitRepository = "git repository"
 // Check runs every configured local-prerequisite check — config validity,
 // git/sf/sfdx-git-delta versions, repo membership + origin, working tree,
 // .deploydeck/ gitignore, git hooks, commit.gpgsign, Salesforce aliases, the
-// informative gh CLI check (HU-014), and the single-instance lock —
+// informative gh CLI, AI model and Jira checks, and the single-instance lock —
 // aggregating them into one report (HU-001: "Prerequisite Check Execution
 // And Reporting").
 //
@@ -87,6 +87,12 @@ func (c *Checker) Check(ctx context.Context) ([]PrereqCheck, error) {
 		return nil, err
 	}
 	all = append(all, aiCheck)
+
+	jiraCheck, err := c.CheckJira(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all = append(all, jiraCheck)
 
 	lockCheck, err := c.CheckLock(ctx)
 	if err != nil {

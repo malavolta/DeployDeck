@@ -1227,6 +1227,213 @@ Como desarrollador, quiero desplegar a un entorno de test (p. ej. DEV) justo des
 - Variantes: gate habilitado, produccion, rama no mapeada, run inelegible, `allowExecution: false`.
 - En CI: si.
 
+## HU-021 - Tablero de release (solo lectura)
+
+Prioridad: Media  
+Tipo: Operativa  
+Fase: Productizacion
+
+### Historia
+
+Como responsable de la release, quiero ver un resumen de las ultimas semanas con el estado de cada historia (en que ramas de entorno esta mergeada y si es candidata a release), sin reconstruirlo a mano PR por PR.
+
+### Tareas
+
+- Comando `deploydeck release status [TICKET] [--since <ventana>] [--release <rama>] [--all]`, de solo lectura: no hace fetch, no escribe en el repositorio y no crea ficheros. Solo git (`origin/<rama>`); sin `gh`, sin Jira y sin pantalla TUI.
+- Leer los hechos de los asuntos de los merge commits (`Merge pull request #N from …`, `Merge branch '…'`, `Merge remote-tracking branch 'origin/…'`) de cada rama de entorno dentro de la ventana, y de todo el historial alcanzable desde produccion.
+- Agrupar por ticket (`ticketPatterns`, sin distinguir mayusculas, normalizado: `otacupyr2371` -> `OTACUPYR-2371`) y asignar un unico estado: `SIN TICKET`, `EN MAIN`, `EN RELEASE`, `CANDIDATA` o `EN CURSO`.
+- Seccion opcional `release:` en `deploydeck.yaml` (`environments`, `branchPattern`, `candidateRequires`, `window`) con defaults derivados de `branches`.
+- Ventana: `--since`, si no `release.window`, si no desde que la release anterior llego a produccion (60 dias si no hay release anterior). La cabecera dice de donde sale la ventana y la hora del ultimo fetch.
+- Para cada candidata, comparar la rama base (la que no lleva sufijo de entorno) con lo mergeado en el entorno requerido usando `git cherry`, y avisar (`base ≠ UAT`, `sin rama base`, `base no comparable`) sin bloquear ni cambiar el estado.
+- Mostrar aparte, por nombre de rama, las ramas mergeadas sin ticket.
+- Con `TICKET`, imprimir el bloque de detalle de esa historia: una linea por entorno con PR, fecha y rama, y la linea de estado.
+- Documentar el comando en el README.
+
+### Criterios De Aceptacion
+
+- Dado un ticket mergeado dentro de la ventana en una rama de `candidateRequires` y ausente de produccion, cuando se ejecuta `deploydeck release status`, entonces aparece en `CANDIDATAS` con `✔` en sus entornos y su rama base en `RAMA`.
+- Dado un ticket mergeado solo en entornos no requeridos, cuando se ejecuta el comando, entonces aparece en `EN CURSO` con `falta <A>` o `falta <A> o <B>`.
+- Dado un ticket cuyo merge es alcanzable desde produccion, cuando se ejecuta el comando, entonces cuenta en `EN MAIN`, que se muestra plegada salvo con `--all`.
+- Dado `--release <rama>`, cuando el ticket esta mergeado en `origin/<produccion>..origin/<rama>`, entonces aparece en `EN RELEASE` y el tablero incorpora la columna `RELEASE`.
+- Dada una candidata cuya rama base no tiene algun commit de lo mergeado en el entorno requerido, cuando se ejecuta el comando, entonces la fila lleva `⚠ base ≠ UAT (N de M commits sin equivalente)` y sigue siendo candidata.
+- Dado un `TICKET` con datos en la ventana, cuando se ejecuta `deploydeck release status TICKET`, entonces se imprime su bloque de detalle; dado un `TICKET` sin datos, entonces el comando falla con `release status: no data for <TICKET> in the window`.
+- Dado un `--since` invalido, una configuracion sin `branches.production` o una rama de entorno que no existe en `origin`, cuando se ejecuta el comando, entonces falla con salida distinta de cero, un error con prefijo `release status: ` y sin tablero en stdout.
+- Dado cualquier resultado, cuando el comando termina, entonces las refs y el arbol de trabajo quedan intactos y no se ha hecho fetch.
+
+### Test E2E
+
+- Harness: repo git temporal con refs `origin/*` publicadas con `git update-ref` (sin remoto) y un `deploydeck.yaml` minimo.
+- Seed: una historia cherry-pickeada a `-INT` y `-UAT` y mergeada por PR en ambos entornos, otra mergeada solo en INT, y una tercera mergeada solo en una rama de release.
+- Asserta: fila candidata, fila en curso y linea de resumen del tablero; bloque de detalle de un ticket; refs y ficheros identicos antes y despues.
+- Variantes: `--since` valido e invalido, `release.window`, `--release`, `--all`, sin `branches.production`, rama de entorno inexistente en `origin`, ticket desconocido.
+- En CI: si.
+
+## HU-022 - Autenticacion con Jira
+
+Prioridad: Media  
+Tipo: Operativa  
+Fase: Productizacion
+
+### Historia
+
+Como persona que empieza de cero con DeployDeck, quiero ejecutar un comando, pegar mi token de Jira y que quede guardado de forma segura en mi equipo (macOS, Windows o Linux), para que DeployDeck pueda hablar con Jira sin que el token acabe en un fichero, un log o el historial de la shell.
+
+### Tareas
+
+- Seccion opcional `jira` en `deploydeck.yaml` con `server` (URL `https` sin path, query ni credenciales) y `project` (clave de proyecto, opcional). El email y el token nunca van en ese fichero.
+- Guardar el token en el almacen de credenciales del sistema operativo (Keychain en macOS, Credential Manager en Windows, Secret Service en Linux): una entrada por servidor, servicio `deploydeck-jira`, cuenta = host del servidor.
+- Resolver credenciales en orden: `DEPLOYDECK_JIRA_HOST` + `DEPLOYDECK_JIRA_EMAIL` + `DEPLOYDECK_JIRA_TOKEN` (las tres o ninguna; solo se usan si `DEPLOYDECK_JIRA_HOST` coincide con el host de `jira.server`, sin distinguir mayusculas), despues el almacen del sistema. `JIRA_API_TOKEN` no se lee.
+- Cliente Jira Cloud REST v3 solo `https`, con Basic auth, timeout de 15 s, sin seguir redirecciones; la identidad se comprueba siempre con `GET /rest/api/3/myself` y el proyecto con `GET /rest/api/3/project/<clave>`.
+- `deploydeck jira login [--email <e>] [--token-stdin]`: pide email y token (token sin eco), verifica identidad y proyecto ANTES de guardar. No existe flag ni argumento que reciba el token.
+- `deploydeck jira logout`: borra la entrada del servidor configurado.
+- `deploydeck jira status`: solo lectura; muestra servidor, origen de las credenciales y el resultado de las dos comprobaciones.
+- Chequeo `Jira` en `deploydeck doctor`, informativo y nunca bloqueante.
+- Documentar en el README la seccion `jira`, los comandos, donde se guarda el token, las variables de entorno y `--token-stdin`.
+
+### Criterios De Aceptacion
+
+- Dado `jira.server` configurado y un token valido, cuando se ejecuta `deploydeck jira login` y se pegan email y token, entonces Jira los verifica, el token queda en el almacen de credenciales del sistema y se muestra servidor, usuario, `✔ Autenticado` y, si hay `jira.project`, `✔ Proyecto <CLAVE> visible`.
+- Dado un token que Jira rechaza o un proyecto que la cuenta no ve, cuando se ejecuta `jira login`, entonces falla con el motivo y no se guarda nada.
+- Dado `--token-stdin` sin `--email`, o una entrada estandar que no es un terminal sin `--token-stdin`, cuando se ejecuta `jira login`, entonces falla con un error que indica como corregirlo.
+- Dado que no hay almacen de credenciales disponible, cuando `jira login` intenta guardar, entonces falla, sugiere `DEPLOYDECK_JIRA_HOST`, `DEPLOYDECK_JIRA_EMAIL` y `DEPLOYDECK_JIRA_TOKEN` y nunca escribe el token en un fichero.
+- Dado un token guardado, cuando se ejecuta `deploydeck jira logout`, entonces se elimina la entrada; dado que no habia ninguno, entonces lo indica y termina con exit 0.
+- Dado credenciales en el almacen o en variables de entorno, cuando se ejecuta `deploydeck jira status`, entonces muestra de donde vienen y el resultado de identidad y proyecto; sin credenciales, con credenciales rechazadas o con el proyecto no visible termina con exit 1.
+- Dado solo una o dos de las tres variables de entorno definidas, cuando se resuelven las credenciales, entonces es un error y no se usa ninguna.
+- Dado las tres variables de entorno definidas y `DEPLOYDECK_JIRA_HOST` distinto del host de `jira.server`, cuando se resuelven las credenciales, entonces es un error que nombra los dos hosts, no se envia ninguna peticion y no se usa el almacen como alternativa.
+- Dado una seccion `jira` invalida en `deploydeck.yaml`, cuando se ejecuta `jira login`, `jira logout` o `jira status`, entonces falla con el error de configuracion antes de pedir nada, enviar peticiones o tocar el almacen.
+- Dado cualquier resultado del chequeo de Jira, cuando se ejecuta `deploydeck doctor`, entonces el chequeo `Jira` es OK o warning, nunca bloqueante, y se omite si `jira` no esta configurado.
+- Dado cualquier camino de estos comandos (exito, rechazo, fallo de red, fallo del almacen), entonces el token no aparece en stdout, stderr, mensajes de error, ficheros ni argumentos de proceso.
+
+### Test E2E
+
+- Harness: `deploydeck.yaml` temporal + almacen de credenciales en memoria + servidor Jira falso (`httptest` TLS) + entrada estandar y terminal falsos.
+- Seed: `jira.server` apuntando al servidor falso, con y sin `jira.project`; almacen vacio o con una entrada previa.
+- Asserta: `jira login` verifica identidad y despues proyecto, guarda la entrada `{"email","token"}` y su stdout coincide con el esperado; `jira status` informa el origen (almacen o entorno); `jira logout` borra la entrada; `doctor` incluye el chequeo `Jira` sin bloquear.
+- Variantes: 401/403 de Jira, proyecto 404, servidor caido o status inesperado, `--token-stdin` sin `--email`, stdin no terminal, email o token vacios, `jira.server` ausente, almacen que falla, solo una o dos de las tres variables de entorno, `DEPLOYDECK_JIRA_HOST` distinto del host configurado, seccion `jira` invalida, servidor que devuelve la cabecera `Authorization` en el cuerpo (el token no se filtra).
+- En CI: si (nunca toca el almacen real ni un Jira real).
+
+## HU-023 - Estado de Jira en el tablero de release
+
+Prioridad: Media  
+Tipo: Operativa  
+Fase: Productizacion
+
+### Historia
+
+Como persona que prepara una release, quiero ver en el tablero de release el estado que Jira da a cada historia junto a lo que dice git, con un aviso donde no coinciden y la fecha de la proxima release, para detectar a tiempo las historias mergeadas que Jira no da por listas y las que Jira da por cerradas sin estar en produccion.
+
+### Tareas
+
+- Tres claves opcionales en la seccion `jira` de `deploydeck.yaml`: `readyStatuses` (estados de Jira que significan "lista para liberar"), `doneStatuses` (estados que significan "liberada") y `releaseVersionPattern` (glob sobre los nombres de version; por defecto `Release *`). Los estados se comparan sin distinguir mayusculas y sin espacios alrededor.
+- Cliente Jira de solo lectura: busqueda de issues con `GET /rest/api/3/search/jql` (`jql=key in (…)`, campos `summary,status,fixVersions`, lotes de 100 claves, paginacion con `nextPageToken`) y versiones del proyecto con `GET /rest/api/3/project/<clave>/versions`.
+- Elegir la proxima release: entre las versiones no liberadas, no archivadas y cuyo nombre cumple `releaseVersionPattern`, la de fecha mas temprana que sea hoy o posterior; la fecha es `releaseDate` o, si falta, la primera `YYYY-MM-DD` del nombre.
+- `deploydeck release status` consulta Jira solo si `jira.server` y `jira.project` estan configurados, no se paso `--no-jira` y hay credenciales (HU-022). Primero comprueba la identidad con `GET /rest/api/3/myself`; solo si responde bien pide las issues y las versiones.
+- Enviar solo las claves que cumplen exactamente `^<jira.project>-[0-9]+$`, reconstruidas a partir de la clave de proyecto validada y del numero; nada de un nombre de rama se concatena en el JQL.
+- Linea de cabecera `Jira: <host> · próxima release: <nombre> (<fecha>, faltan N días)` despues de `Último fetch:` (y de `Rama de release:`), con sus variantes `es hoy`, `faltan 1 día`, sin fecha y sin proxima release.
+- Columna `JIRA` entre `MAIN` y `RAMA` con el estado de la historia, o `—` si no hay dato.
+- Avisos de desacuerdo al final de la fila: `⚠ Jira no la da por lista`, `⚠ Jira la da por cerrada`, `⚠ Jira la da por lista`, `⚠ Jira sin cerrar`.
+- Detalle por ticket: resumen en la primera linea, linea `JIRA` con el estado y las versiones de correccion, y el aviso como ultima linea.
+- Flag `--no-jira` para imprimir el tablero solo con git.
+- Quitar los caracteres de control de todo texto que viene de Jira antes de imprimirlo.
+- Documentar en el README la columna, los avisos, la linea de proxima release, `--no-jira` y las tres claves nuevas.
+
+### Criterios De Aceptacion
+
+- Dado `jira.server` y `jira.project` configurados y credenciales validas, cuando se ejecuta `deploydeck release status`, entonces el tablero muestra la linea `Jira: <host>` con la proxima release, la columna `JIRA` con el estado de cada historia y los avisos de desacuerdo.
+- Dado que `jira` no esta configurado, que falta `jira.project` o que se pasa `--no-jira`, cuando se ejecuta `release status`, entonces la salida es identica byte a byte a la del tablero sin Jira, no se lee el almacen de credenciales y no se envia ninguna peticion.
+- Dado Jira configurado pero sin credenciales, con credenciales rechazadas, con un error al resolver las credenciales o con cualquier fallo de una peticion, cuando se ejecuta `release status`, entonces el tablero se imprime igual que sin Jira mas una linea `Jira: no disponible (<motivo>)` y el comando termina con exit 0.
+- Dado credenciales que Jira rechaza en `/rest/api/3/myself`, cuando se ejecuta `release status`, entonces no se envia ninguna busqueda.
+- Dado una seccion `jira` invalida, cuando se ejecuta `release status`, entonces falla con `release status: config: jira.…` antes de cualquier trabajo de git o de red y no imprime ningun tablero.
+- Dado una fila cuyo ticket es de otro proyecto, una fila sin ticket o una clave que Jira no devuelve, cuando se pinta el tablero, entonces su columna `JIRA` es `—`, no tiene aviso de Jira y su clave no se envia a Jira.
+- Dado una rama cuyo nombre contiene texto como `PROJ-1) OR project = SECRET (`, cuando se consulta Jira, entonces el JQL enviado es exactamente `key in (PROJ-1)`.
+- Dado `readyStatuses` (R) y `doneStatuses` (D), cuando una `CANDIDATA` o `EN RELEASE` tiene un estado que no esta en R ni en D, entonces la fila termina con `⚠ Jira no la da por lista`; cuando una `CANDIDATA`, `EN RELEASE` o `EN CURSO` tiene un estado de D, con `⚠ Jira la da por cerrada`; cuando una `EN CURSO` tiene un estado de R, con `⚠ Jira la da por lista`; cuando una `EN MAIN` tiene un estado que no esta en D, con `⚠ Jira sin cerrar`. Cada regla necesita configuradas las listas que menciona y hay como mucho un aviso de Jira por fila.
+- Dado una fila con aviso de base y aviso de Jira, cuando se pinta, entonces el de Jira va despues, separado por dos espacios; una fila `EN CURSO` mantiene primero su `falta …`.
+- Dado un ticket con datos en Jira, cuando se ejecuta `release status <TICKET>`, entonces la primera linea anade ` — <resumen>`, hay una linea `JIRA` despues de `MAIN` con el estado y las versiones de correccion, solo se pide esa clave y no se piden las versiones; sin datos o con Jira no disponible el bloque es el de siempre.
+- Dado un resumen, un estado o un nombre de version con saltos de linea o secuencias de escape, cuando se imprime, entonces esos caracteres de control se eliminan y no aparece ninguna linea ni secuencia de terminal falsa.
+- Dado cualquier camino del comando (exito, sin credenciales, rechazo, fallo de red, servidor que devuelve la cabecera `Authorization`), entonces el token no aparece en stdout, stderr ni en el error.
+
+### Test E2E
+
+- Harness: repositorio git temporal + `deploydeck.yaml` con seccion `jira` + almacen de credenciales en memoria + servidor Jira falso (`httptest` TLS) que registra rutas y JQL + reloj fijo.
+- Seed: historias en INT y UAT (candidata y en curso), credenciales en el almacen en memoria, issues y versiones en el servidor falso.
+- Asserta: salida completa del tablero y del detalle con Jira; orden de las peticiones (`/myself`, busqueda, versiones); JQL decodificado; sin Jira o con `--no-jira` la salida es la del tablero de HU-021 y no hay peticiones ni lecturas del almacen.
+- Variantes: sin credenciales, 401/403 en la identidad, 500 en la busqueda, fallo en las versiones, servidor caido, variables de entorno incompletas o de otro host, `jira.project` ausente, seccion `jira` invalida, ticket de otro proyecto, nombre de rama hostil, `--all` con `EN MAIN`, detalle de un ticket que Jira no devuelve, texto remoto con caracteres de control, servidor que devuelve las credenciales en cada campo (el token no se filtra).
+- En CI: si (nunca toca el almacen real ni un Jira real).
+
+## HU-024 - Promocion Automatica Hasta La PR
+
+Prioridad: Alta  
+Tipo: Producto  
+Fase: Productizacion
+
+### Historia
+
+Como desarrollador, quiero que, despues de elegir ticket, commits y destino y confirmar el plan, DeployDeck ejecute solo todos los pasos siguientes, me vaya mostrando el estado, se detenga unicamente ante un bloqueo real (por ejemplo un conflicto) y me entregue el resultado final (la PR), sin tener que pulsar ocho confirmaciones que no deciden nada.
+
+### Tareas
+
+- Seccion opcional `automation` en `deploydeck.yaml`:
+
+```yaml
+automation:
+  mode: auto            # auto | manual
+  prTitle: formula      # formula | ai
+  stops: [queue]        # paradas fijas: verification, package, queue, push, pr
+  environments:         # por rama destino o glob, como sandboxes y gates
+    "Release/*":
+      mode: manual
+```
+
+- Defaults al cargar el fichero: `mode: auto` y `prTitle: formula`; sin `stops` ni `environments`. El modo de un destino se resuelve por clave exacta de `environments`, despues por glob y despues por el `mode` general; una entrada de `environments` solo cambia `mode`.
+- Errores de validacion: `config: automation.mode "<v>" must be auto or manual`, `config: automation.prTitle "<v>" must be formula or ai`, `config: automation.stops entry "<v>" is not a checkpoint (allowed: verification, package, queue, push, pr)`, `config: automation.environments "<k>" has mode "<v>", must be auto or manual` y `config: automation.prTitle is ai but ai is not enabled`.
+- El preview del plan sigue siendo una parada. En modo automatico muestra `Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR.`: esa confirmacion es el consentimiento para el push y para la PR.
+- Un piloto confirma por el usuario las pantallas de confirmacion pura (verificacion post-pick, resumen de package, cola de deploys, resultado de validacion, confirmacion de push y creacion de la PR) ejecutando la misma accion que su tecla. No reintenta ningun paso fallido.
+- El piloto se detiene en la pantalla existente con la linea `automático en pausa: <motivo>`. Motivos:
+  - `el cherry-pick no terminó limpiamente`
+  - `la promoción es parcial: revisa los ficheros marcados`
+  - `el package está vacío`
+  - `el package incluye tipos sensibles`
+  - `el package incluye cambios destructivos`
+  - `no se pudo consultar la cola de deploys`
+  - `la validación no terminó en Succeeded`
+  - `esta corrida no tiene una validación exitosa`
+  - `el push falló`
+  - `la creación del PR falló`
+  - `parada configurada en automation.stops`
+- Significado de cada entrada de `stops`: `verification` espera en la verificacion post-pick, `package` en el resumen de package y `queue` en la cola de deploys (las tres hasta `enter`); `push` espera en el resultado de la validacion hasta `p` (la pantalla de push ya no vuelve a preguntar); `pr` espera en los datos de la PR, tras el push, hasta `g` y su confirmacion.
+- El push automatico solo ocurre si la validacion de esta misma corrida termino en `Succeeded`. Un `SucceededPartial` o una rama reutilizada sin commits nuevos esperan al usuario.
+- Una tecla de volver o de editar pausa el piloto; la tecla de avance de la pantalla lo reanuda. Si el usuario elimina el bloqueo en la misma pantalla (`r` en la cola, `o` en un package vacio), el piloto continua solo. Tras resolver un conflicto continua hasta la PR.
+- Titulo de la PR: `formula` usa el titulo de formula y no pide sugerencia a la IA; `ai` espera la sugerencia y la usa, y si falla usa el titulo de formula.
+- Sin `gh` autenticado no se crea la PR: la corrida termina con la rama pusheada y la URL de comparacion, y la pantalla muestra `Entregado sin PR: gh no está autenticado; abre el PR desde la URL de comparación.`
+- El run guarda si se lanzo en automatico (campo opcional `auto` de `run.json`); al reanudarlo se respeta, salvo que la configuracion actual resuelva su destino a manual.
+- Vista de progreso: mientras dura una corrida automatica, desde la creacion de la rama hasta la PR, una linea de tiempo sobre la pantalla muestra los pasos `rama de promoción`, `cherry-picks`, `verificación`, `delta`, `package`, `cola de deploys`, `validación`, `push` y `PR` con su estado: `[OK]` hecho, `[..]` en curso, `[--]` pendiente, `[!!]` esperando al usuario, `[XX]` fallido.
+- Fuera de alcance: el quick deploy sigue siendo manual (gate y `DESPLEGAR` tecleado, HU-015 y HU-020); la re-promocion (HU-016) y los modos standalone (HU-018) mantienen su flujo paso a paso.
+- Documentar la seccion `automation` en el README.
+
+### Criterios De Aceptacion
+
+- Dado un `deploydeck.yaml` sin seccion `automation`, cuando se confirma el plan de una promocion limpia con `gh` autenticado, entonces DeployDeck crea la rama, aplica los picks, genera el delta, consulta la cola, valida, hace un unico push y crea una unica PR sin mas teclas, y la pantalla termina mostrando la URL de la PR.
+- Dado un destino que resuelve a automatico, cuando se muestra el preview del plan, entonces aparece la linea de consentimiento; dado un destino manual, entonces no aparece y cada pantalla espera su tecla como hasta ahora.
+- Dado `mode: manual` (general o por `environments`), cuando se recorre el flujo, entonces todas las vistas son identicas byte a byte a las anteriores a esta historia.
+- Dado cualquiera de los motivos de parada, cuando el flujo llega a esa pantalla, entonces no se ejecuta ningun comando y la vista muestra `automático en pausa: <motivo>`.
+- Dada una entrada en `stops`, cuando el flujo llega a ese punto, entonces espera con `parada configurada en automation.stops` y continua solo despues de la tecla de avance.
+- Dado un push o una creacion de PR fallidos, entonces se ejecuto exactamente un intento y el piloto espera al usuario.
+- Dada una validacion `SucceededPartial`, o una rama reutilizada sin commits nuevos, entonces no hay push hasta que el usuario pulsa `p`.
+- Dado un bloqueo de cola fallida, cuando el usuario pulsa `r` y la consulta responde bien, entonces la validacion arranca sin mas teclas.
+- Dado `prTitle: formula`, entonces no se pide ninguna sugerencia a la IA y la PR lleva el titulo de formula; dado `prTitle: ai`, entonces la PR no se crea mientras la sugerencia esta pendiente y lleva el titulo sugerido, o el de formula si la peticion falla.
+- Dado `gh` sin autenticar, entonces no se crea ninguna PR, se muestra la URL de comparacion y la linea `Entregado sin PR: …`, y el paso `PR` de la linea de tiempo queda pendiente, no fallido.
+- Dado un run guardado como automatico, cuando se reanuda, entonces sigue en automatico; si su destino ahora es manual, o el `run.json` no tiene el campo `auto`, se reanuda en manual.
+- Dada una re-promocion, un modo standalone o un quick deploy, entonces nada se confirma por el usuario aunque `mode` sea `auto`.
+- Dada una corrida automatica, cuando la validacion esta en curso, entonces la linea de tiempo muestra los seis primeros pasos con `[OK]`, `[..] validación` y los dos ultimos con `[--]`; en una corrida manual no hay linea de tiempo.
+
+### Test E2E
+
+- Harness: modelo de la TUI conducido por `Model.Update` con `git` y `gh` falsos (`exec.FakeRunner`) y generador de IA falso.
+- Seed: plan confirmado para `PROJ-1` hacia `UAT` con `automation.mode: auto`.
+- Asserta: cada punto de control avanza solo en automatico y espera en manual; numero exacto de llamadas a `git push` y `gh pr create`; titulo enviado a `gh pr create`; linea de pausa por motivo; campo `auto` del run; pasos y linea de tiempo por fase.
+- Variantes: cada motivo de parada, `stops` con `queue` y con `push`, tecla de volver, tecla de editar, bloqueo eliminado en la misma pantalla, `prTitle: ai` con exito y con fallo, `gh` sin autenticar, reanudacion con destino ahora manual, re-promocion y modos standalone, validacion de una corrida anterior en la misma sesion.
+- En CI: si.
+
 ## Orden De Implementacion Recomendado
 
 1. HU-001 - Validar prerequisitos locales.
@@ -1247,6 +1454,10 @@ Como desarrollador, quiero desplegar a un entorno de test (p. ej. DEV) justo des
 16. HU-017 - Limpieza de ramas y runs.
 17. HU-019 - Pipeline de release de DeployDeck.
 17b. HU-020 - Deploy a entorno sin gate desde el resultado.
+17c. HU-021 - Tablero de release (solo lectura).
+17d. HU-022 - Autenticacion con Jira.
+17e. HU-023 - Estado de Jira en el tablero de release.
+17f. HU-024 - Promocion automatica hasta la PR.
 18. HU-018 - Modos standalone (futuro).
 19. HU-015 - Quick deploy opcional (futuro).
 
@@ -1274,6 +1485,10 @@ Tallas: S = 1-2 dias, M = 3-5 dias, L = 1-2 semanas (una persona, sin pulir UI m
 | HU-017 | Limpieza de ramas y runs | Productizacion | S |
 | HU-019 | Pipeline de release | Productizacion | M |
 | HU-020 | Deploy sin gate desde el resultado | Productizacion | S |
+| HU-021 | Tablero de release (solo lectura) | Productizacion | M |
+| HU-022 | Autenticacion con Jira | Productizacion | M |
+| HU-023 | Estado de Jira en el tablero de release | Productizacion | M |
+| HU-024 | Promocion automatica hasta la PR | Productizacion | M |
 | HU-018 | Modos standalone | Futuro | M |
 | HU-015 | Quick deploy | Futuro | S |
 
@@ -1301,7 +1516,7 @@ Total orientativo del alcance de la epica (sin las dos historias de fase Futuro)
 
 ## Indice De Tests E2E
 
-Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de cada historia). Leyenda de harness: `temp` = repo git temporal; `sgd` = + `sfdx-git-delta` real; `sf-fake` = `exec` falso con JSON enlatado; `alias` = org real en local via `DEPLOYDECK_E2E_ORG`; `fs` = fixtures de filesystem; `gh-fake` = `gh` falso.
+Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de cada historia). Leyenda de harness: `temp` = repo git temporal; `sgd` = + `sfdx-git-delta` real; `sf-fake` = `exec` falso con JSON enlatado; `alias` = org real en local via `DEPLOYDECK_E2E_ORG`; `fs` = fixtures de filesystem; `gh-fake` = `gh` falso; `jira-fake` = servidor Jira falso (`httptest`) + almacen de credenciales en memoria.
 
 | HU | Harness | Verifica (resumen) | CI |
 | --- | --- | --- | --- |
@@ -1325,3 +1540,7 @@ Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de ca
 | HU-018 | temp + sgd / sf-fake / alias | modos delta y validacion standalone (futuro) | parcial |
 | HU-019 | CI + goreleaser | build/test en PR y snapshot de release | si |
 | HU-020 | fs + sf-fake | deploy desde el resultado en entorno sin gate | si |
+| HU-021 | temp | tablero de release, detalle por ticket y errores, sin escrituras | si |
+| HU-022 | fs + jira-fake | login, logout y status de Jira; chequeo no bloqueante en doctor | si |
+| HU-023 | temp + jira-fake | estado de Jira, avisos y proxima release en el tablero; Jira nunca lo hace fallar | si |
+| HU-024 | gh-fake | piloto automatico: paradas, push y PR sin teclas, linea de tiempo | si |

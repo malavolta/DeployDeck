@@ -132,10 +132,16 @@ quickDeploy:
 
 ai:
   enabled: false
+
+automation:
+  mode: auto
 ```
 
 `delta.sourceDirs` siempre es relativa a la raíz Git. Mantén `allowExecution: false` para impedir despliegues
 reales durante las pruebas.
+
+`automation` es opcional y `mode: auto` es su valor por defecto: tras confirmar el plan, DeployDeck sigue solo
+hasta la PR. Con `mode: manual` cada pantalla espera su tecla.
 
 ## 8. Ignorar archivos temporales
 
@@ -192,9 +198,12 @@ deploydeck
 En la interfaz:
 
 1. Selecciona la promoción hacia INT.
-2. Revisa la rama y el commit propuestos.
-3. Ejecuta la validación.
-4. Confirma la creación de la PR.
+2. Revisa la rama y el commit propuestos en el preview del plan y confírmalo. Esa confirmación autoriza
+   también el push de la rama y la creación de la PR.
+3. DeployDeck aplica el cherry-pick, genera el delta, valida, hace push y crea la PR sin más teclas. Una
+   línea sobre la pantalla muestra el paso en curso.
+4. Si algo necesita tu atención, la pantalla se detiene con `automático en pausa: <motivo>`. Resuélvelo y
+   pulsa la tecla que indica el pie de la pantalla para continuar.
 
 DeployDeck puede proponer comandos como:
 
@@ -204,8 +213,11 @@ git checkout -b deploy/DEMO-123-to-INT origin/INT
 git cherry-pick -x <HASH_DEL_COMMIT>
 ```
 
-Un informe completo de validación no significa automáticamente que la PR se
-haya creado: completa la acción de creación de PR.
+La prueba termina cuando la pantalla muestra la URL de la PR. Si `gh` no está
+autenticado, DeployDeck no puede crearla: muestra `Entregado sin PR: …` y la
+URL de comparación para abrirla desde el navegador. Con `automation.mode: manual`,
+un informe completo de validación no significa que la PR se haya creado:
+completa el push y la acción de creación de PR.
 
 ## 12. Comprobar la PR
 

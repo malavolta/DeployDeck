@@ -102,21 +102,8 @@ func (m Model) keySucceeded(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch {
 	case key.Matches(msg, keys.Push):
-		// A run with no promotion branch (a standalone validate — HU-018) never
-		// created a deliverable branch, so push is nonsensical: `git push -u
-		// origin ""` is an invalid refspec (adversarial-review Finding 3). Only
-		// offer push when a promotion branch actually exists.
-		if m.plan.PromotionBranch == "" {
-			m.notice = noBranchNotice
-			return m, nil
-		}
-		m.pushErr = nil
-		m.prErr = nil
-		m.prURL = ""
-		m.prExisting = false
-		m.pushPhase = pushConfirm
-		m.state = StatePushPreparation
-		return m, nil
+		// Only offered when a promotion branch actually exists.
+		return m.advanceToPush()
 	case key.Matches(msg, keys.Delete):
 		// Same promotion-branch gate as `p` (Finding 3): a promotion-less
 		// standalone validate has no branch to delete, so never fire the
@@ -450,9 +437,7 @@ func (m Model) keyPushPreparation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case pushConfirm:
 		switch {
 		case key.Matches(msg, keys.Push):
-			m.pushErr = nil
-			m.pushPhase = pushPushing
-			return m, m.pushCmd()
+			return m.advancePush()
 		case key.Matches(msg, keys.Esc):
 			// Nothing was pushed yet: back to the result screen.
 			m.state = StateSucceeded
@@ -525,13 +510,11 @@ func (m Model) keyPushPreparation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				// effectiveTitle()/effectiveDescription() at call time, so
 				// aiAccepted must be set before it's returned.
 				m.aiAccepted = true
-				m.pushPhase = pushPRCreating
-				return m, m.createPRCmd()
+				return m.advanceCreatePR()
 			case key.Matches(msg, keys.DeclineAny):
 				// Explicitly decline the suggestion: create with the default
 				// formula title and empty body (aiAccepted stays false).
-				m.pushPhase = pushPRCreating
-				return m, m.createPRCmd()
+				return m.advanceCreatePR()
 			case key.Matches(msg, keys.NoAny):
 				m.pushPhase = pushReady
 				return m, nil
@@ -543,8 +526,7 @@ func (m Model) keyPushPreparation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			switch {
 			case key.Matches(msg, keys.Yes):
 				// The single, explicit confirmation that fires gh pr create.
-				m.pushPhase = pushPRCreating
-				return m, m.createPRCmd()
+				return m.advanceCreatePR()
 			case key.Matches(msg, keys.No):
 				m.pushPhase = pushReady
 				return m, nil
@@ -1139,9 +1121,7 @@ func (m Model) confirmTarget() (tea.Model, tea.Cmd) {
 func (m Model) keyPlanPreview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Enter):
-		m.state = StateBranchCreation
-		m, spin := m.startSpinner()
-		return m, tea.Batch(m.branchCreateCmd(), spin)
+		return m.advancePlan()
 	case key.Matches(msg, keys.Esc):
 		m.notice = ""
 		m.state = StateTargetSelection
@@ -1200,18 +1180,7 @@ func (m Model) conflictCursor() int {
 func (m Model) keyVerification(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Enter):
-		// Confirm gated by the reused cherry-pick gate (delta-generation spec:
-		// "entry gated by post-pick verification"): a failed/aborted run never
-		// enters delta generation.
-		if !m.DeltaAllowed() {
-			m.notice = "delta y validación bloqueados: el cherry-pick no terminó limpiamente"
-			return m, nil
-		}
-		m.notice = ""
-		m.deltaErr = nil
-		m.state = StateDeltaGeneration
-		m, spin := m.startSpinner()
-		return m, tea.Batch(m.deltaCmd(), spin)
+		return m.advanceVerification()
 	case key.Matches(msg, keys.Quit):
 		return m, m.quitCmd()
 	case key.Matches(msg, keys.Edit):
@@ -1290,7 +1259,7 @@ func (m Model) keyPackageReview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // confirmPackageReview gates on the empty-package override, then enters the
 // HU-009 QueueReview stop and fires queueCmd (own-job identity + active
 // DeployRequest queue).
-func (m Model) confirmPackageReview() (tea.Model, tea.Cmd) {
+func (m Model) confirmPackageReview() (Model, tea.Cmd) {
 	if m.summary.Empty && !m.emptyConfirmed {
 		m.notice = "un package vacío bloquea la validación: pulsa o para forzar, o e para editar la selección"
 		return m, nil
@@ -1308,11 +1277,7 @@ func (m Model) confirmPackageReview() (tea.Model, tea.Cmd) {
 func (m Model) keyQueueReview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Enter):
-		m.notice = ""
-		m.validateErr = nil
-		m.state = StateValidationStart
-		m, spin := m.startSpinner()
-		return m, tea.Batch(m.validateCmd(), spin)
+		return m.advanceQueue()
 	case key.Matches(msg, keys.Retry):
 		m.queueErr = nil
 		m.queueLoading = true

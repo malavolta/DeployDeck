@@ -32,8 +32,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	was := m.spinnerActive()
 	next, cmd := m.update(msg)
 	nm, ok := next.(Model)
-	if !ok || was || !nm.spinnerActive() || nm.spinning {
+	if !ok {
 		return next, cmd
+	}
+	// The automatic pilot confirms whatever checkpoint the message left the
+	// flow waiting on; a no-op unless the run was launched in automatic mode.
+	nm, cmd = nm.settle(m, msg, cmd)
+	if was || !nm.spinnerActive() || nm.spinning {
+		return nm, cmd
 	}
 	// Entering any spinner phase seeds exactly one tick loop, whatever the
 	// entry point was; the tick clears spinning when the phase is over.
@@ -450,6 +456,11 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 	switch {
 	case m.repoState.InProgress && isCherryPickPhase(rec.Phase) && containsSHA(rec.Commits, m.repoState.CurrentSHA):
 		m.runID = rec.RunID
+		// A run launched in automatic mode keeps advancing on its own, unless
+		// the configuration has since made its target manual.
+		m.pilot = pilot{auto: rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto}
+		// No report from an earlier run in this session belongs to this one.
+		m.report = salesforce.DeployReport{}
 		m.plan.Ticket = rec.Ticket
 		m.plan.TargetBranch = rec.Target
 		m.plan.SandboxAlias = rec.Alias
@@ -473,6 +484,7 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.repoStateCmd(), tickCmd())
 	case rec.JobID != "" && !salesforce.IsTerminal(rec.Status):
 		m.runID = rec.RunID
+		m.pilot = pilot{auto: rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto}
 		m.jobID = rec.JobID
 		m.plan.Ticket = rec.Ticket
 		m.plan.TargetBranch = rec.Target
@@ -587,6 +599,10 @@ func (m Model) onDiscoverDone(msg discoverDoneMsg) (tea.Model, tea.Cmd) {
 func (m Model) startRePromoteInto(rec runs.Record) (tea.Model, tea.Cmd) {
 	next, ok := git.NextEnvironmentBranch(m.deps.Config, rec.Target)
 	if !ok {
+		// A normal promotion from here on: nothing of an abandoned
+		// re-promotion may bleed onto it.
+		m.sourceRunID = ""
+		m.rePromoteMissing = nil
 		m.ticket = rec.Ticket
 		m.notice = "no hay siguiente entorno configurado después de " + rec.Target + "; continúa manualmente"
 		m.prelim = preliminaryTarget(m.deps.Config)
@@ -669,6 +685,7 @@ func (m Model) onBranchCreated(msg branchCreatedMsg) (tea.Model, tea.Cmd) {
 			UpdatedAt:   now,
 			SourceRunID: m.sourceRunID,
 			TestLevel:   m.plan.TestLevel,
+			Auto:        m.pilot.auto,
 		})
 	}
 
@@ -732,6 +749,8 @@ func (m Model) onReuseReady(msg reuseReadyMsg) (tea.Model, tea.Cmd) {
 		rec.PickTotal = len(rec.Commits)
 		rec.Phase = "cherry-pick"
 		rec.UpdatedAt = now
+		// This launch decides how the reused run continues if it is resumed.
+		rec.Auto = m.pilot.auto
 		m.runID = rec.RunID
 		if m.deps.Runs != nil {
 			_ = m.deps.Runs.Save(rec)
@@ -751,6 +770,7 @@ func (m Model) onReuseReady(msg reuseReadyMsg) (tea.Model, tea.Cmd) {
 				UpdatedAt:   now,
 				SourceRunID: m.sourceRunID,
 				TestLevel:   m.plan.TestLevel,
+				Auto:        m.pilot.auto,
 			})
 		}
 	}
@@ -977,6 +997,9 @@ func (m Model) onDeltaDone(msg deltaDoneMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.deltaErr = nil
+	// A new package is a new decision: an override given to an earlier empty
+	// one does not carry over.
+	m.emptyConfirmed = false
 	m.deltaResult = msg.result
 	m.summary = msg.summary
 	m.plan = git.RegisterDeltaArtifacts(m.plan, msg.result.PackageXMLPath, msg.result.DestructiveChangesPath)
@@ -1007,6 +1030,12 @@ func (m Model) onDeltaDone(msg deltaDoneMsg) (tea.Model, tea.Cmd) {
 // `esc` backs out). Success stores the parsed entries and the resolved
 // own-job identity for the view's highlight + approximate position.
 func (m Model) onQueueDone(msg queueDoneMsg) (tea.Model, tea.Cmd) {
+	if m.state != StateQueueReview {
+		// A result that lands after the flow left the queue (a second
+		// retry's answer, a step back) must not pull the screen back or
+		// start the validation again.
+		return m, nil
+	}
 	m.queueLoading = false
 	m.identity = msg.identity
 	if msg.err != nil {
@@ -1357,6 +1386,10 @@ func (m Model) onPushDone(msg pushDoneMsg) (tea.Model, tea.Cmd) {
 // but fires it proactively; it NEVER auto-accepts — aiAccepted is set ONLY by
 // an explicit second 'a', so effectiveTitle()/effectiveDescription() still
 // gate on it (no silent override).
+//
+// auto-promotion: while the pilot is engaged the title policy decides instead.
+// `formula` requests nothing; `ai` requests the suggestion and the PR
+// checkpoint waits for it (autopilot.go).
 func (m Model) onPrepDone(msg prepDoneMsg) (tea.Model, tea.Cmd) {
 	m.authState = msg.auth
 	m.originURL = msg.originURL
@@ -1381,6 +1414,12 @@ func (m Model) onPrepDone(msg prepDoneMsg) (tea.Model, tea.Cmd) {
 		// notice, rather than silently reusing a stale, unreusable PR
 		// (design: "closed/merged falls through to normal create").
 		m.notice = "el PR anterior de esta rama ya está cerrado/mergeado; se creará uno nuevo"
+	}
+
+	// An engaged pilot under the formula title policy creates the PR at once,
+	// so a suggestion would be requested only to be thrown away.
+	if m.pilot.engaged() && !m.automation().AITitle {
+		return m, nil
 	}
 
 	var cmd tea.Cmd

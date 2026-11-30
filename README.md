@@ -12,7 +12,9 @@ Built with [Bubble Tea](https://github.com/charmbracelet/bubbletea), Bubbles,
 
 ## The flow
 
-Each step is its own screen:
+Each step is its own screen. After you confirm the plan, DeployDeck goes
+through the screens up to the PR on its own and stops only where something
+needs you (see [Automatic promotion](#automatic-promotion)):
 
 1. **Doctor** — checks `git`, `sf`, `sfdx-git-delta`, `gh`.
 2. **Select** — suggests the ticket from your branch, discovers the commits in
@@ -146,6 +148,27 @@ gates:
 quickDeploy:
   allowExecution: false
 
+# Automatic promotion. Optional: omit the block and every key takes the
+# default below. After you confirm the plan, DeployDeck runs the rest of the
+# promotion on its own, up to the PR — see "Automatic promotion".
+automation:
+  # auto (default): continue alone after the plan. manual: wait for a key on
+  # every screen.
+  mode: auto
+  # Title of the PR the automatic flow creates. formula (default):
+  # "<ticket> - Promote changes to <target>". ai: wait for the local model's
+  # suggestion and use it, falling back to the formula title if it fails;
+  # requires ai.enabled: true.
+  prTitle: formula
+  # Checkpoints that always wait for you, even in auto. Any of: verification,
+  # package, queue, push, pr. Default: none.
+  stops: [queue]
+  # Per-target mode, keyed by branch name or glob like sandboxes and gates.
+  # An exact key wins over a glob. Only `mode` can be overridden.
+  environments:
+    "Release/*":
+      mode: manual
+
 # Local AI to draft the PR title/description. Optional: omit the block (or set
 # enabled: false) and DeployDeck runs the same. If the model is unreachable it
 # degrades silently — it never blocks the flow. Any OpenAI-compatible server
@@ -154,11 +177,46 @@ ai:
   enabled: false
   endpoint: "http://localhost:11434"
   model: "qwen2.5-coder:3b"
+
+# Release board (`deploydeck release status`). Optional: omit the block and
+# every key takes the default below.
+release:
+  # Board columns, in order. Default: branches.integration, then any other
+  # `branches` key (except integration/uat/production) sorted by key, then
+  # branches.uat.
+  environments: [INT, INTEG, UAT, UAT2]
+  # Glob that recognizes release branches. Default: "Release/*".
+  branchPattern: "Release/*"
+  # A story merged into ANY of these is a release candidate. Each entry must
+  # be one of the environments. Default: [branches.uat].
+  candidateRequires: [UAT, UAT2]
+  # How far back to look: Nd, Nw, Nm (days, weeks, calendar months) or a
+  # YYYY-MM-DD date. Default: since the previous release reached production
+  # (60 days when there is none).
+  window: 6w
+
+# Jira Cloud site and, optionally, a project key. Optional: omit the block and
+# DeployDeck runs the same. Credentials NEVER go in this file — see "Jira".
+jira:
+  server: https://your-site.atlassian.net
+  # With a project, the release board also shows what Jira says of each story.
+  project: PROJ
+  # Jira status names that mean "ready to release" and "released". Compared
+  # ignoring case and surrounding spaces. Optional: with neither list the
+  # board shows the Jira status but raises no disagreement warning.
+  readyStatuses: ["LISTO PARA LIBERAR"]
+  doneStatuses: ["COMPLETADO"]
+  # Glob over Jira version names that selects the release versions, for the
+  # board's "próxima release" line. Default: "Release *".
+  releaseVersionPattern: "Release *"
 ```
 
 `branches`, `sandboxes`, `ticketPatterns`, `branchFormat` and `delta` are
-required; `projectDir`, `gates`, `quickDeploy` and `ai` are optional and
+required; `projectDir`, `gates`, `quickDeploy`, `ai` and `jira` are optional and
 default to off (`projectDir` defaults to a flat layout — see above).
+`release` is optional too; its defaults are noted in the block above.
+`automation` is optional and defaults to **on** (`mode: auto`): set
+`mode: manual` to confirm every step yourself.
 
 ## Use
 
@@ -167,6 +225,84 @@ above. To deploy: from the run history, press `x` on a validated run to open the
 deploy screen, then type `DESPLEGAR`. On a gated target, DeployDeck checks
 approvals, resolved threads, the validation comment and the signature first, and
 blocks with the list of what's missing before touching the org.
+
+### Automatic promotion
+
+By default, once you confirm the plan preview DeployDeck runs the rest of the
+promotion on its own — branch, cherry-picks, verification, delta, package,
+deploy queue, validation, push, PR — and ends on the PR URL. You still choose
+the ticket, the commits and the target. The plan preview always waits for you
+and says what confirming starts:
+
+```
+Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR.
+```
+
+**That confirmation is your consent for the push and for the PR.** Neither
+asks again unless you configure a stop.
+
+While it runs, a timeline above the screen shows where the run is
+(`[OK]` done, `[..]` running, `[--]` pending, `[!!]` waiting for you, `[XX]`
+failed):
+
+```
+  [OK] rama de promoción · [OK] cherry-picks · [OK] verificación · [OK] delta · [OK] package · [OK] cola de deploys · [..] validación · [--] push · [--] PR
+```
+
+The run stops on the existing screen, with `automático en pausa: <motivo>`,
+when something needs a person:
+
+| It stops on | When | Reason shown |
+|---|---|---|
+| Verification | the cherry-pick did not finish cleanly | `el cherry-pick no terminó limpiamente` |
+| Verification | the promotion is partial | `la promoción es parcial: revisa los ficheros marcados` |
+| Package | the package is empty | `el package está vacío` |
+| Package | it has sensitive metadata types | `el package incluye tipos sensibles` |
+| Package | it has destructive changes | `el package incluye cambios destructivos` |
+| Deploy queue | the queue query failed | `no se pudo consultar la cola de deploys` |
+| Validation result | the validation did not end in `Succeeded` (e.g. `SucceededPartial`) | `la validación no terminó en Succeeded` |
+| Push | the push failed | `el push falló` |
+| Push | the run validated nothing (a reused branch with nothing new to apply) | `esta corrida no tiene una validación exitosa` |
+| PR | `gh pr create` failed | `la creación del PR falló` |
+| Any checkpoint in `stops` | always | `parada configurada en automation.stops` |
+
+A cherry-pick conflict, a branch collision and a failed delta or validation
+stop the run on their own screens, as before.
+
+- **Continue.** Press the key the screen already offers (`enter`, or `p` on
+  the result and push screens) and the run goes on by itself. If you fix the
+  blocker in place — `r` on a failed queue query, `o` on an empty package — it
+  continues without another key. After you resolve a conflict it continues to
+  the PR.
+- **Take over.** Any back or edit key pauses the automatic run; it resumes
+  when you move forward again.
+- **Nothing is retried.** A failed push or PR waits for you.
+- **Only a clean validation is pushed.** DeployDeck pushes on its own only
+  after a validation of this run ended in `Succeeded`.
+
+What each `stops` entry means:
+
+| Entry | The run waits on | Until you press |
+|---|---|---|
+| `verification` | the post-pick verification | `enter` |
+| `package` | the package summary | `enter` |
+| `queue` | the deploy queue | `enter` |
+| `push` | the validation result, before pushing | `p` (once; the push screen does not ask again) |
+| `pr` | the PR data, after the push | `g`, then confirm |
+
+Without an authenticated `gh` the run cannot create the PR. It ends on the
+pushed branch and the compare URL and says so:
+`Entregado sin PR: gh no está autenticado; abre el PR desde la URL de comparación.`
+
+A run that you quit and resume keeps the mode it was launched in, unless the
+configuration now makes its target manual.
+
+Automatic mode ends at the PR. **The deploy stays manual**: quick deploy keeps
+its gate check and the typed `DESPLEGAR`. Re-promotion and the standalone
+delta and validation modes are step-by-step too.
+
+To go back to confirming every step, set `automation.mode: manual`, for
+everything or for some targets under `automation.environments`.
 
 ### Deploying to a test environment
 
@@ -191,11 +327,268 @@ deploydeck                    # launch the TUI
 deploydeck doctor             # check prerequisites
 deploydeck pr verify <url>    # confirm a PR was created by DeployDeck (exit 0 = ok)
 deploydeck runs prune         # trim local run history
+deploydeck release status     # read-only release board (see below)
+deploydeck jira login         # verify a Jira API token and store it safely
+deploydeck jira status        # where the Jira credentials come from, and whether Jira accepts them
+deploydeck jira logout        # delete the stored Jira token
 deploydeck --version
 ```
 
 `pr verify` uses distinct exit codes (0 verified · 1 mismatch · 2 no marker ·
 3 dev · 4 degraded), so it fits straight into CI.
+
+### Release board
+
+`deploydeck release status` shows, per story, which environment branches it is
+merged into and whether it is a release candidate: merged into a required
+environment and not yet in production. It reads merge commits only, so it needs
+neither `gh` nor Jira; when Jira is configured it adds what Jira says next to
+what git says (see [Jira on the board](#jira-on-the-board)).
+
+```sh
+deploydeck release status [TICKET] [--since <window>] [--release <branch>] [--all] [--no-jira]
+```
+
+- `TICKET` prints the detail of one story instead of the board. It is
+  normalized like branch names are: `proj123` finds `PROJ-123`.
+- `--since` sets where the window starts: `Nd`, `Nw`, `Nm` (days, weeks,
+  calendar months ago) or a `YYYY-MM-DD` date. It wins over `release.window`;
+  with neither, the window starts when the previous release reached production
+  (60 days back when there is none).
+- `--release <branch>` names the open release branch, without `origin/`. It
+  adds a `RELEASE` column and the `EN RELEASE` section.
+- `--all` lists the stories already in production instead of only counting them.
+- `--no-jira` does not contact Jira: the board is printed from git alone, exactly
+  as when Jira is not configured.
+
+```
+Tablero de release
+Ventana: desde 2026-10-23 (release anterior: Release/Octubre2026)
+Último fetch: 2026-11-26 12:55
+
+CANDIDATAS (1)
+  HISTORIA  INT  UAT  MAIN  RAMA
+  PROJ-123  ✔    ✔    ·     feature/PROJ-123  ⚠ base ≠ UAT (1 de 2 commits sin equivalente)
+
+EN CURSO (1)
+  HISTORIA  INT  UAT  MAIN  RAMA
+  PROJ-130  ✔    ·    ·     feature/PROJ-130  falta UAT
+
+EN MAIN (39) — usar --all para listarlas
+
+Resumen: 1 candidatas · 1 en curso · 0 en release · 0 sin ticket · 39 en main
+```
+
+```
+$ deploydeck release status PROJ-123
+PROJ-123
+   INT   MERGEADO  #926  2026-11-23  feature/PROJ-123-INT
+   UAT   MERGEADO  #927  2026-11-23  feature/PROJ-123-UAT
+   MAIN  NO ESTÁ
+CANDIDATA A RELEASE — NO ESTÁ EN MAIN
+⚠ base ≠ UAT (1 de 2 commits sin equivalente)
+```
+
+`RAMA` is the story's base branch, the one with no environment suffix, which is
+what goes to the release. A candidate carries a warning when that branch is
+missing on the remote (`⚠ sin rama base`) or lacks commits that were merged into
+the required environment (`⚠ base ≠ UAT`); the warning never changes the state.
+DeployDeck's own promotion branches (the ones named after `branchFormat`, such
+as `deploy/PROJ-123-to-UAT`) do not carry their base in their name, so for them
+the base is the remote branch of the same ticket that is not a promotion
+branch, has no environment suffix, and is not a release, environment or
+production branch. With exactly one such branch, `RAMA` shows it and the check
+compares against it; with none, `RAMA` shows the promotion branch and the row
+may end with `⚠ sin rama base`; with several, the row ends with
+`⚠ base no comparable`.
+Merged branches with no ticket in their name are listed apart under
+`SIN TICKET`.
+
+The command is read-only: it never fetches, never writes to the repository and
+creates no files. It reads the remote-tracking refs (`origin/<branch>`) as they
+are, so run `git fetch` first; `Último fetch` shows how old the data is. The
+columns, the release-branch glob, the candidate rule and the default window come
+from the optional [`release:` block](#configure).
+
+#### Jira on the board
+
+When `jira.server` and `jira.project` are set and credentials are available
+(`deploydeck jira login`, or the environment variables — see [Jira](#jira)),
+the board also shows the Jira status of each story, where Jira and git disagree,
+and the next release:
+
+```
+Tablero de release
+Ventana: desde 2026-10-23 (release anterior: Release/Octubre2026)
+Último fetch: 2026-11-26 12:55
+Jira: your-site.atlassian.net · próxima release: Release 2026-12-16 (2026-12-16, faltan 20 días)
+
+CANDIDATAS (2)
+  HISTORIA  INT  UAT  MAIN  JIRA                RAMA
+  PROJ-123  ✔    ✔    ·     EN PROGRESO         feature/PROJ-123  ⚠ sin rama base  ⚠ Jira no la da por lista
+  PROJ-124  ✔    ✔    ·     LISTO PARA LIBERAR  feature/PROJ-124
+
+EN CURSO (1)
+  HISTORIA  INT  UAT  MAIN  JIRA                RAMA
+  PROJ-130  ✔    ·    ·     LISTO PARA LIBERAR  feature/PROJ-130  falta UAT  ⚠ Jira la da por lista
+
+Resumen: 2 candidatas · 1 en curso · 0 en release · 0 sin ticket · 0 en main
+```
+
+- **The `JIRA` column** holds the story's Jira status, or `—` when there is no
+  data: a branch with no ticket, a ticket of another project, or an issue Jira
+  did not return (it does not exist, or your account cannot see it). Only keys
+  of `jira.project` are asked for.
+- **Disagreement warnings** follow the row's other notes. They compare the row's
+  state with `jira.readyStatuses` (R) and `jira.doneStatuses` (D); a rule applies
+  only when the lists it mentions are configured, and a row gets at most one
+  (`Jira la da por cerrada` wins):
+
+  | Row state | Condition on the Jira status | Warning |
+  |---|---|---|
+  | `CANDIDATA`, `EN RELEASE` | R configured, status not in R and not in D | `⚠ Jira no la da por lista` |
+  | `CANDIDATA`, `EN RELEASE`, `EN CURSO` | D configured, status in D | `⚠ Jira la da por cerrada` |
+  | `EN CURSO` | R configured, status in R | `⚠ Jira la da por lista` |
+  | `EN MAIN` | D configured, status not in D | `⚠ Jira sin cerrar` |
+
+  A warning never changes the state of a row, and the summary line is the same
+  with or without Jira.
+- **The next-release line** names the Jira host and the next release: among the
+  project's versions that are neither released nor archived and whose name
+  matches `jira.releaseVersionPattern`, the one with the earliest date that is
+  today or later. A version's date is its release date in Jira or, without one,
+  the first `YYYY-MM-DD` in its name. The line reads `(2026-12-16, es hoy)` on
+  the day, `faltan 1 día` the day before, shows only the name for a release
+  without a date, and only the host when there is no next release.
+- **The detail** of a ticket gains its summary, a `JIRA` line with the status and
+  the fix versions, and the same warning as a last line:
+
+  ```
+  $ deploydeck release status PROJ-123
+  PROJ-123 — Alta de expedientes
+     INT   MERGEADO  #926  2026-11-23  feature/PROJ-123-INT
+     UAT   MERGEADO  #927  2026-11-23  feature/PROJ-123-UAT
+     MAIN  NO ESTÁ
+     JIRA  EN PROGRESO · Release 2026-12-16
+  CANDIDATA A RELEASE — NO ESTÁ EN MAIN
+  ⚠ sin rama base
+  ⚠ Jira no la da por lista
+  ```
+
+**Jira is optional and never makes the board fail.** Without `jira.server` and
+`jira.project`, or with `--no-jira`, the output is exactly the board above this
+section and nothing is read from the credential store or sent anywhere. When
+Jira is configured but cannot be used, the board is printed as without Jira plus
+one line saying why, and the command still exits 0:
+
+```
+Jira: no disponible (sin credenciales; ejecutar: deploydeck jira login)
+Jira: no disponible (credenciales rechazadas; ejecutar: deploydeck jira login)
+Jira: no disponible (jira: unexpected status 500 from /rest/api/3/search/jql)
+```
+
+(The detail of a ticket prints no such line: it is then exactly the detail
+without Jira.) The one exception is a `jira:` block that is itself invalid: that
+is a configuration error and fails the command, as it does for the `jira`
+commands.
+
+Jira is only read — identity, the board's issues and the project's versions —
+and nothing read from it is written anywhere but the terminal. Summaries,
+status names and version names are remote text and are cleaned before they are
+printed: control characters and invisible format characters (bidirectional
+overrides, zero-width characters) are removed and every run of whitespace
+becomes one space. In the board a status longer than 40 characters is shortened
+to 39 plus `…`; the detail prints it whole. Everything one run asks Jira shares
+a 30-second limit; past it Jira is reported as unavailable and the board is
+printed without it.
+
+## Jira
+
+DeployDeck can hold credentials for a Jira Cloud site. They are used for two
+things: checking that Jira accepts them and that the configured project is
+visible (`deploydeck jira status`, and a non-blocking line in
+`deploydeck doctor`), and showing on the release board what Jira says of each
+story (see [Jira on the board](#jira-on-the-board)). Jira is only ever read:
+DeployDeck writes nothing to it.
+
+Point DeployDeck at the site in `deploydeck.yaml`. `server` must be an `https`
+URL with a host and nothing else; everything else is optional:
+
+```yaml
+jira:
+  server: https://your-site.atlassian.net
+  project: PROJ
+  readyStatuses: ["LISTO PARA LIBERAR"]
+  doneStatuses: ["COMPLETADO"]
+  releaseVersionPattern: "Release *"
+```
+
+| Key | Meaning |
+|-----|---------|
+| `project` | The Jira project key. Needed for the release board to read Jira. |
+| `readyStatuses` | Jira status names that mean "ready to release". |
+| `doneStatuses` | Jira status names that mean "released". |
+| `releaseVersionPattern` | Glob over Jira version names that selects the release versions. Default `Release *`. |
+
+Status names are compared ignoring case and surrounding spaces, and no entry of
+either list may be empty. The two lists only drive the board's disagreement
+warnings: with neither, the board still shows the Jira status. Setting any of
+these keys without `server` is rejected.
+
+Create a **classic API token** at
+<https://id.atlassian.com/manage-profile/security/api-tokens> ("Create API
+token"), then:
+
+```sh
+deploydeck jira login     # asks for the account e-mail, then the token (hidden)
+deploydeck jira status    # server, credential source, identity and project checks
+deploydeck jira logout    # deletes the stored token of the configured server
+```
+
+`login` checks the credentials against Jira **before** saving anything: a token
+Jira rejects, or an account that cannot see `jira.project`, is never stored.
+`status` exits 1 when there are no credentials, when Jira rejects them or when
+the project is not visible.
+
+**Where the token is stored.** In the operating system's credential store, one
+entry per Jira server (service `deploydeck-jira`, account = the server host):
+
+| OS | Store |
+|----|-------|
+| macOS | Keychain |
+| Windows | Credential Manager |
+| Linux | Secret Service (GNOME Keyring, KWallet, …) |
+
+The token is never written to `deploydeck.yaml`, `.deploydeck/`, run artifacts,
+logs or command output, and no command takes it as an argument, so it stays out
+of your shell history and the process list.
+
+**Non-interactive login.** `--token-stdin` reads the token from standard input
+(first line) and requires `--email`; when standard input is a terminal the token
+is still read hidden. Pipe it from your secret manager — do not type the token
+into the command line:
+
+```sh
+op read "op://Private/Jira API token/credential" |
+  deploydeck jira login --email you@example.com --token-stdin
+```
+
+**Environment variables.** Where there is no credential store (CI, a headless
+Linux box), set these three variables instead of running `login`; they take
+precedence over the stored entry:
+
+```sh
+export DEPLOYDECK_JIRA_HOST=giss.atlassian.net   # the host of jira.server (with its port, if any)
+export DEPLOYDECK_JIRA_EMAIL=you@example.com
+export DEPLOYDECK_JIRA_TOKEN=...                 # inject from the CI secret store
+```
+
+`DEPLOYDECK_JIRA_HOST` binds the credentials to one server: they are used only
+when it equals the host of `jira.server` (case-insensitive). If it names another
+host DeployDeck refuses to send them and reports an error, so a repository whose
+`deploydeck.yaml` points at a different server never receives your token.
+Setting only one or two of the three is an error. `JIRA_API_TOKEN` is
+deliberately not read.
 
 ## Notes
 

@@ -104,6 +104,11 @@ type Record struct {
 	// written before ManifestPath existed still Load()s cleanly with it
 	// zero-valued. NO SchemaVersion bump accompanies this growth either.
 	ManifestPath string `json:"manifestPath,omitempty"`
+
+	// Auto records that the run was launched in automatic mode, so a resumed
+	// run keeps advancing on its own. `omitempty`: a run.json written before
+	// it existed loads as a manual run. No SchemaVersion bump.
+	Auto bool `json:"auto,omitempty"`
 }
 
 // Writer persists run records under baseDir/.deploydeck/runs/. baseDir is

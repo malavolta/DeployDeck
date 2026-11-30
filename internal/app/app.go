@@ -367,6 +367,8 @@ type Model struct {
 	deps  Deps
 	state State
 	err   error
+	// pilot is the automatic flow of this run (autopilot.go).
+	pilot pilot
 	// notice is a transient, non-terminal message (e.g. an empty-selection
 	// or unmapped-sandbox block) shown on the current screen.
 	notice string

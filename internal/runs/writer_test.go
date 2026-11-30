@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1067,5 +1068,35 @@ func TestWriter_Prune_NeverTouchesArbitraryPaths(t *testing.T) {
 
 	if _, err := os.Stat(sibling); err != nil {
 		t.Errorf("Prune must never touch paths outside .deploydeck/runs/, sibling dir gone: %v", err)
+	}
+}
+
+// TestRecord_Auto_RoundTripsAndIsOmittedWhenFalse: Auto survives Save/Load,
+// and a manual run's run.json does not carry the field at all.
+func TestRecord_Auto_RoundTripsAndIsOmittedWhenFalse(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+
+	for _, tc := range []struct {
+		runID string
+		auto  bool
+	}{{"run-auto", true}, {"run-manual", false}} {
+		if err := w.Save(runs.Record{RunID: tc.runID, Auto: tc.auto}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		got, err := w.Load(tc.runID)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got.Auto != tc.auto {
+			t.Fatalf("%s: Auto = %v, want %v", tc.runID, got.Auto, tc.auto)
+		}
+		raw, err := os.ReadFile(filepath.Join(base, ".deploydeck", "runs", tc.runID, "run.json"))
+		if err != nil {
+			t.Fatalf("reading run.json: %v", err)
+		}
+		if has := strings.Contains(string(raw), `"auto"`); has != tc.auto {
+			t.Fatalf("%s: run.json carries \"auto\" = %v, want %v\n%s", tc.runID, has, tc.auto, raw)
+		}
 	}
 }
