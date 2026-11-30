@@ -38,6 +38,9 @@ type pilot struct {
 	paused bool
 	// hold is why it paused; empty when the user paused it by going back.
 	hold string
+	// blocked: it paused on a checkpoint's own blocker (not a configured
+	// stop), so it continues by itself once the user clears that blocker.
+	blocked bool
 }
 
 func (p pilot) engaged() bool { return p.auto && !p.paused }
@@ -120,7 +123,7 @@ var checkpoints = []checkpoint{
 			switch {
 			case m.pushErr != nil:
 				return holdPushFailed
-			case !m.validatedClean():
+			case !m.validated():
 				// Reusing a branch with nothing new to apply lands here
 				// without validating anything in this run.
 				return holdNotValidated
@@ -156,6 +159,12 @@ var checkpoints = []checkpoint{
 // success, the only result the pilot pushes without asking.
 func (m Model) validatedClean() bool {
 	return m.report.Status == "Succeeded"
+}
+
+// validated reports whether this run's validation succeeded at all. A partial
+// success counts: the user already decided to push it on the success screen.
+func (m Model) validated() bool {
+	return m.validatedClean() || m.report.Status == "SucceededPartial"
 }
 
 func checkpointAt(m Model) (checkpoint, bool) {
@@ -223,10 +232,22 @@ func (m Model) afterKey(prev Model) Model {
 	}
 	switch {
 	case to > from:
-		m.pilot.paused, m.pilot.hold = false, ""
+		m.pilot = pilot{auto: true}
 	case to < from:
 		// The user's own step back needs no explanation on screen.
-		m.pilot.paused, m.pilot.hold = true, ""
+		m.pilot = pilot{auto: true, paused: true}
+	}
+	return m
+}
+
+// unblocked re-engages a pilot whose blocker the user cleared in place (a
+// retried queue query, an overridden empty package).
+func (m Model) unblocked() Model {
+	if !m.pilot.auto || !m.pilot.paused || !m.pilot.blocked {
+		return m
+	}
+	if cp, ok := checkpointAt(m); ok && cp.hold(m) == "" {
+		m.pilot = pilot{auto: true}
 	}
 	return m
 }
@@ -238,6 +259,7 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	if _, ok := msg.(tea.KeyMsg); ok {
 		m = m.afterKey(prev)
 	}
+	m = m.unblocked()
 	if !m.pilot.engaged() {
 		return m, cmd
 	}
@@ -250,12 +272,12 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 			break
 		}
 		// A real blocker explains the pause better than a configured stop.
-		reason := cp.hold(m)
-		if reason == "" && cp.name != "" && policy.StopsAt(cp.name) {
-			reason = holdConfiguredStop
+		if reason := cp.hold(m); reason != "" {
+			m.pilot = pilot{auto: true, paused: true, hold: reason, blocked: true}
+			break
 		}
-		if reason != "" {
-			m.pilot.paused, m.pilot.hold = true, reason
+		if cp.name != "" && policy.StopsAt(cp.name) {
+			m.pilot = pilot{auto: true, paused: true, hold: holdConfiguredStop}
 			break
 		}
 
@@ -276,9 +298,13 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// pauseBanner is the line every screen gains while the pilot waits.
+// pauseBanner is the line a checkpoint's screen gains while the pilot waits
+// on it. Other screens the user visits meanwhile do not show it.
 func (m Model) pauseBanner() string {
 	if !m.pilot.auto || !m.pilot.paused || m.pilot.hold == "" {
+		return ""
+	}
+	if _, ok := checkpointAt(m); !ok {
 		return ""
 	}
 	return styleWarn.Render(pauseLabel+m.pilot.hold) + "\n"

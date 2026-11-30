@@ -456,8 +456,11 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 	switch {
 	case m.repoState.InProgress && isCherryPickPhase(rec.Phase) && containsSHA(rec.Commits, m.repoState.CurrentSHA):
 		m.runID = rec.RunID
-		// A run launched in automatic mode keeps advancing on its own.
-		m.pilot = pilot{auto: rec.Auto}
+		// A run launched in automatic mode keeps advancing on its own, unless
+		// the configuration has since made its target manual.
+		m.pilot = pilot{auto: rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto}
+		// No report from an earlier run in this session belongs to this one.
+		m.report = salesforce.DeployReport{}
 		m.plan.Ticket = rec.Ticket
 		m.plan.TargetBranch = rec.Target
 		m.plan.SandboxAlias = rec.Alias
@@ -481,7 +484,7 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.repoStateCmd(), tickCmd())
 	case rec.JobID != "" && !salesforce.IsTerminal(rec.Status):
 		m.runID = rec.RunID
-		m.pilot = pilot{auto: rec.Auto}
+		m.pilot = pilot{auto: rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto}
 		m.jobID = rec.JobID
 		m.plan.Ticket = rec.Ticket
 		m.plan.TargetBranch = rec.Target

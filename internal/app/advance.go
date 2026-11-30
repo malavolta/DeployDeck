@@ -1,6 +1,10 @@
 package app
 
-import tea "github.com/charmbracelet/bubbletea"
+import (
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/malavolta/DeployDeck/internal/salesforce"
+)
 
 // Advance actions: what each confirmation key of the promotion flow does.
 // Every one is called from its key handler and from the automatic pilot, so
@@ -10,7 +14,10 @@ import tea "github.com/charmbracelet/bubbletea"
 const deltaBlockedNotice = "delta y validación bloqueados: el cherry-pick no terminó limpiamente"
 
 // advancePlan runs the confirmed plan: fetch and create the promotion branch.
+// A new run starts here, so a report left by an earlier run in the same
+// session is dropped: it says nothing about this one.
 func (m Model) advancePlan() (Model, tea.Cmd) {
+	m.report = salesforce.DeployReport{}
 	m.state = StateBranchCreation
 	m, spin := m.startSpinner()
 	return m, tea.Batch(m.branchCreateCmd(), spin)

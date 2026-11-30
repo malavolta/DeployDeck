@@ -255,14 +255,15 @@ func TestPilot_PackageReviewHolds(t *testing.T) {
 		m := confirmPlan(t, Deps{Dir: "/repo", Config: autoConfig()})
 		m.state = StateDeltaGeneration
 		m, _ = send(m, deltaDoneMsg{summary: delta.PackageSummary{Empty: true}})
-		m, _ = press(m, "o")
 		if m.State() != StatePackageReview {
-			t.Fatalf("the override alone must not advance, got %v", m.State())
+			t.Fatalf("an empty package should hold on StatePackageReview, got %v", m.State())
 		}
-		m, _ = press(m, "enter")
+		// The override is the user's explicit decision: it clears the blocker.
+		m, _ = press(m, "o")
 		if m.State() != StateQueueReview {
-			t.Fatalf("enter after the override should reach StateQueueReview, got %v", m.State())
+			t.Fatalf("the override should continue to StateQueueReview, got %v", m.State())
 		}
+		requireNoPause(t, m)
 	})
 
 	t.Run("manual waits on a clean package", func(t *testing.T) {
@@ -753,5 +754,99 @@ func TestPilot_PushConfirmWithoutValidationHolds(t *testing.T) {
 	drain(cmd)
 	if n := pushCalls(fr); n != 1 {
 		t.Fatalf("p should push exactly once, got %d", n)
+	}
+}
+
+// A validation from an earlier run in the same session says nothing about the
+// run that starts when a new plan is confirmed.
+func TestPilot_PreviousRunsValidationDoesNotCountForANewRun(t *testing.T) {
+	fr := pushRunner(true)
+	m := planPreview(Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+	m.report = salesforce.DeployReport{Status: "Succeeded"}
+	m, _ = press(m, "enter")
+	m.plan.PromotionBranch = pilotBranch
+	m.state = StatePushPreparation
+	m.pushPhase = pushConfirm
+	m, cmd := send(m, tea.WindowSizeMsg{})
+	if m.pushPhase != pushConfirm {
+		t.Fatalf("the new run has no validation: it should hold on pushConfirm, got phase %v", m.pushPhase)
+	}
+	requirePause(t, m, "esta corrida no tiene una validación exitosa")
+	drain(cmd)
+	if n := pushCalls(fr); n != 0 {
+		t.Fatalf("no push without a validation in this run, got %d", n)
+	}
+}
+
+// The pause line belongs to the screen the pilot paused on.
+func TestPilot_PauseLineStaysOnItsScreen(t *testing.T) {
+	cfg := autoConfig()
+	cfg.Automation.Stops = []string{config.CheckpointPush}
+	m := validated(t, Deps{Dir: "/repo", Config: cfg})
+	m, _ = send(m, succeededReport())
+	requirePause(t, m, "parada configurada en automation.stops")
+
+	m.state = StateMainMenu
+	requireNoPause(t, m)
+}
+
+// Once the user clears what held the pilot, it continues without another key.
+func TestPilot_ClearedBlockerResumes(t *testing.T) {
+	m, _ := send(queueLoading(t, autoConfig()), queueDoneMsg{err: errStub})
+	requirePause(t, m, "no se pudo consultar la cola de deploys")
+
+	m, _ = press(m, "r")
+	if m.State() != StateQueueReview {
+		t.Fatalf("r should retry the queue query in place, got %v", m.State())
+	}
+	m, cmd := send(m, queueDoneMsg{})
+	if m.State() != StateValidationStart {
+		t.Fatalf("a successful retry should continue to StateValidationStart, got %v", m.State())
+	}
+	if cmd == nil {
+		t.Fatal("continuing should return the validate command")
+	}
+	requireNoPause(t, m)
+}
+
+// A configured stop is not a blocker: nothing clears it but the user's key.
+func TestPilot_ConfiguredStopDoesNotResumeOnItsOwn(t *testing.T) {
+	cfg := autoConfig()
+	cfg.Automation.Stops = []string{config.CheckpointQueue}
+	m, _ := send(queueLoading(t, cfg), queueDoneMsg{})
+	m, cmd := send(m, tea.WindowSizeMsg{})
+	if m.State() != StateQueueReview || cmd != nil {
+		t.Fatalf("a configured stop must keep waiting, got state %v", m.State())
+	}
+	requirePause(t, m, "parada configurada en automation.stops")
+}
+
+// After a partial success, p on the success screen is the push decision: the
+// push confirmation must not ask again.
+func TestPilot_PartialValidationPushesAfterP(t *testing.T) {
+	fr := pushRunner(true)
+	m := validated(t, Deps{Dir: "/repo", Config: autoConfig(), Git: git.New(fr)})
+	m, _ = send(m, reportDoneMsg{report: salesforce.DeployReport{Status: "SucceededPartial"}})
+	m, cmd := press(m, "p")
+	if m.State() != StatePushPreparation || m.pushPhase != pushPushing {
+		t.Fatalf("p should push, got state %v phase %v", m.State(), m.pushPhase)
+	}
+	requireNoPause(t, m)
+	drain(cmd)
+	if n := pushCalls(fr); n != 1 {
+		t.Fatalf("p should push exactly once, got %d", n)
+	}
+}
+
+// A run recorded as automatic resumes step by step when the configuration now
+// makes its target manual.
+func TestPilot_ResumeHonorsAManualConfiguration(t *testing.T) {
+	m := New(Deps{Dir: "/repo", Config: testConfig()})
+	m.state = StateRunHistory
+	m.runs = []runs.Record{{RunID: "r1", Ticket: "PROJ-1", Target: "UAT", Alias: "UAT_SBX", JobID: "0Af1", Status: "InProgress", Auto: true}}
+	m, _ = press(m, "enter")
+	m, _ = send(m, succeededReport())
+	if m.State() != StateSucceeded {
+		t.Fatalf("a manual configuration must wait on the success screen, got %v", m.State())
 	}
 }
