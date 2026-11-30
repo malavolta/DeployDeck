@@ -44,8 +44,6 @@ type pilot struct {
 	// stopped: a configured stop holds it. Only the screen's key releases
 	// it, whatever blocker came and went meanwhile.
 	stopped bool
-	// at is the index in checkpoints of the one it paused on.
-	at int
 }
 
 func (p pilot) engaged() bool { return p.auto && !p.paused }
@@ -173,21 +171,12 @@ func (m Model) validated() bool {
 }
 
 func checkpointAt(m Model) (checkpoint, bool) {
-	if i := checkpointIndex(m); i >= 0 {
-		return checkpoints[i], true
-	}
-	return checkpoint{}, false
-}
-
-// checkpointIndex is the position in checkpoints of the one the model waits
-// on, or -1.
-func checkpointIndex(m Model) int {
-	for i, cp := range checkpoints {
+	for _, cp := range checkpoints {
 		if cp.at(m) {
-			return i
+			return cp, true
 		}
 	}
-	return -1
+	return checkpoint{}, false
 }
 
 // automation is the policy of the run's target.
@@ -241,9 +230,11 @@ func (m Model) afterKey(prev Model) Model {
 		m.pilot = pilot{auto: m.pilotEligible() && m.automation().Auto}
 		return m
 	}
-	if m.state == StateMainMenu {
-		// The run is over for this session: whatever starts next (a
-		// standalone mode, a re-promotion) is not this automatic run.
+	if m.state == StateMainMenu || to == 1 || to == 2 {
+		// Back at the menu, the selection or the plan, no run is launched:
+		// the next plan confirmation decides again. This also covers the
+		// screens outside the flow that lead back there (a cancelled branch
+		// collision), so a late result cannot carry an automatic run on.
 		m.pilot = pilot{}
 		return m
 	}
@@ -264,20 +255,17 @@ func (m Model) afterKey(prev Model) Model {
 // appeared since the pause (a failed retry on a configured stop) becomes the
 // reason. A blocker the user cleared (a retried queue query, an overridden
 // empty package) re-engages the pilot, unless a configured stop also holds
-// it: that one waits for the screen's key even if the flow has moved on.
+// it: that one waits for a key even if the flow has moved on to another
+// checkpoint, whose own blocker is then the reason shown.
 func (m Model) refreshHold() Model {
 	if !m.pilot.auto || !m.pilot.paused || m.pilot.hold == "" {
 		return m
 	}
-	i := checkpointIndex(m)
-	if i < 0 {
+	cp, ok := checkpointAt(m)
+	if !ok {
 		return m
 	}
-	reason := ""
-	if i == m.pilot.at {
-		reason = checkpoints[i].hold(m)
-	}
-	switch {
+	switch reason := cp.hold(m); {
 	case reason != "":
 		m.pilot.hold, m.pilot.blocked = reason, true
 	case m.pilot.stopped:
@@ -295,6 +283,11 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	if _, ok := msg.(tea.KeyMsg); ok {
 		m = m.afterKey(prev)
 	}
+	if _, ok := msg.(cancelDoneMsg); ok && m.pilot.auto {
+		// The user asked to cancel this run. Even if Salesforce had already
+		// finished it, the pilot must not carry it on to a push.
+		m.pilot = pilot{auto: true, paused: true}
+	}
 	m = m.refreshHold()
 	if !m.pilot.engaged() {
 		return m, cmd
@@ -303,19 +296,18 @@ func (m Model) settle(prev Model, msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	policy := m.automation()
 	cmds := []tea.Cmd{cmd}
 	for i := 0; i < maxPilotSettleSteps && m.pilot.engaged(); i++ {
-		at := checkpointIndex(m)
-		if at < 0 {
+		cp, ok := checkpointAt(m)
+		if !ok {
 			break
 		}
-		cp := checkpoints[at]
 		stopped := cp.name != "" && policy.StopsAt(cp.name)
 		// A real blocker explains the pause better than a configured stop.
 		if reason := cp.hold(m); reason != "" {
-			m.pilot = pilot{auto: true, paused: true, hold: reason, blocked: true, stopped: stopped, at: at}
+			m.pilot = pilot{auto: true, paused: true, hold: reason, blocked: true, stopped: stopped}
 			break
 		}
 		if stopped {
-			m.pilot = pilot{auto: true, paused: true, hold: holdConfiguredStop, stopped: true, at: at}
+			m.pilot = pilot{auto: true, paused: true, hold: holdConfiguredStop, stopped: true}
 			break
 		}
 
