@@ -55,8 +55,8 @@ type Deps struct {
 	// every jira command fail, and `release status` report Jira as
 	// unavailable, instead of reaching for the real credential store.
 	Jira func() jiraDeps
-	// AgentDeps composes the app.Deps the non-interactive commands (`plan`)
-	// run the promotion flow with, rooted at dir, and a cleanup to call when
+	// AgentDeps composes the app.Deps the non-interactive commands (`plan`,
+	// `promote`, `resume`) run the promotion flow with, rooted at dir, and a cleanup to call when
 	// the command ends. main() wires defaultAgentDeps; tests swap out what a
 	// test machine lacks. Nil makes those commands fail.
 	AgentDeps func(dir string) (app.Deps, func(), error)
@@ -88,6 +88,8 @@ func newRootCmd(deps Deps) *cobra.Command {
 	root.AddCommand(newPRCmd())
 	root.AddCommand(newJiraCmd(deps))
 	root.AddCommand(newPlanCmd(deps))
+	root.AddCommand(newPromoteCmd(deps))
+	root.AddCommand(newResumeCmd(deps))
 
 	root.Version = version.String()
 

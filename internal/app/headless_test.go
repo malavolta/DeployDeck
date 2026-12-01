@@ -481,7 +481,7 @@ func TestOutcome_HeldOnAPausedCheckpoint(t *testing.T) {
 	if out.HoldReason != holdEmptyPackage {
 		t.Errorf("holdReason = %q", out.HoldReason)
 	}
-	if !reflect.DeepEqual(out.AllowedActions, []string{ActionOverride, ActionAbort}) {
+	if !reflect.DeepEqual(out.AllowedActions, []string{ActionOverride}) {
 		t.Errorf("allowedActions = %v", out.AllowedActions)
 	}
 	if out.Screen != "package_review" || out.RunID != "20260102-PROJ-1" {
@@ -506,7 +506,7 @@ func TestOutcome_HeldWithoutAPilotNamesTheBlocker(t *testing.T) {
 	if out.Status != StatusHeld || out.HoldReason != holdDestructive {
 		t.Errorf("status = %q holdReason = %q", out.Status, out.HoldReason)
 	}
-	if !reflect.DeepEqual(out.AllowedActions, []string{ActionContinue, ActionAbort}) {
+	if !reflect.DeepEqual(out.AllowedActions, []string{ActionContinue}) {
 		t.Errorf("allowedActions = %v", out.AllowedActions)
 	}
 }
@@ -713,5 +713,64 @@ func TestScreenName_EveryStateHasAStableName(t *testing.T) {
 			t.Errorf("states %d and %d share the screen name %q", other, s, name)
 		}
 		seen[name] = s
+	}
+}
+
+// TestOutcome_AllowedActionsPerScreen pins the decisions each screen offers a
+// program: exactly these, and nothing on any other screen.
+func TestOutcome_AllowedActionsPerScreen(t *testing.T) {
+	type variant struct {
+		name  string
+		setup func(m *Model)
+		want  []string
+	}
+	authed := func(phase pushPhase) func(m *Model) {
+		return func(m *Model) { m.pushPhase, m.authState = phase, github.AuthAuthenticated }
+	}
+	screens := map[State][]variant{
+		StateBranchCollision:    {{want: []string{ActionReuse, ActionRecreate, ActionAbort}}},
+		StateCherryPickConflict: {{want: []string{ActionContinue, ActionAbort}}},
+		StatePickVerification:   {{want: []string{ActionContinue}}},
+		StateQueueReview:        {{want: []string{ActionContinue}}},
+		StateSucceeded: {
+			{want: []string{ActionContinue}},
+			{name: "no promotion branch", setup: func(m *Model) { m.plan.PromotionBranch = "" }},
+			{name: "branch delete being confirmed", setup: func(m *Model) { m.cleanupPhase = cleanupStrongConfirm }},
+		},
+		StatePackageReview: {
+			{want: []string{ActionContinue}},
+			{name: "empty", setup: func(m *Model) { m.summary.Empty = true }, want: []string{ActionOverride}},
+			{name: "empty, overridden", setup: func(m *Model) { m.summary.Empty, m.emptyConfirmed = true, true }, want: []string{ActionContinue}},
+		},
+		StatePushPreparation: {
+			{name: "push confirmation", setup: func(m *Model) { m.pushPhase = pushConfirm }, want: []string{ActionContinue}},
+			{name: "PR pending", setup: authed(pushReady), want: []string{ActionContinue}},
+			{name: "PR being confirmed", setup: authed(pushPRConfirm), want: []string{ActionContinue}},
+			// Without gh the run is delivered without a PR: nothing to decide.
+			{name: "no gh", setup: func(m *Model) { m.pushPhase, m.authState = pushReady, github.AuthUnauthenticated }},
+		},
+		// The delta and a validation that did not start are retried by
+		// resuming the run; no action names them.
+		StateDeltaGeneration: {{name: "failed", setup: func(m *Model) { m.deltaErr = errStub }}},
+		StateValidationStart: {{name: "failed", setup: func(m *Model) { m.validateErr = errStub }}},
+	}
+	for s := State(0); s < stateCount; s++ {
+		variants := screens[s]
+		if variants == nil {
+			variants = []variant{{}}
+		}
+		for _, v := range variants {
+			m := runModel(s)
+			if v.setup != nil {
+				v.setup(&m)
+			}
+			out := m.Outcome()
+			if !reflect.DeepEqual(out.AllowedActions, v.want) {
+				t.Errorf("%s %s: allowedActions = %v, want %v", screenName(s), v.name, out.AllowedActions, v.want)
+			}
+			if len(v.want) > 0 && out.Status != StatusHeld {
+				t.Errorf("%s %s: status = %q, want held", screenName(s), v.name, out.Status)
+			}
+		}
 	}
 }

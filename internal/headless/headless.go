@@ -39,8 +39,9 @@ type options struct {
 type Option func(*options)
 
 // WithRecurring tells Drive which messages are ticks that re-arm themselves
-// for as long as their screen is shown. On a waiting model, neither such a
-// tick nor what it starts is waited for.
+// for as long as their screen is shown. On a waiting model what such a tick
+// starts is held back: it runs only if a result still due puts the model back
+// to work, and never once Drive has returned.
 func WithRecurring(recurring func(tea.Msg) bool) Option {
 	return func(o *options) { o.recurring = recurring }
 }
@@ -92,9 +93,20 @@ func Drive(ctx context.Context, m Model, cmd tea.Cmd, opts ...Option) (Model, er
 	}
 	start(cmd, false)
 
+	// held are the commands of recurring ticks that landed on a waiting
+	// model. Running them would leave a re-poll at work over the repository
+	// after Drive returns, racing the caller's next step.
+	var held []tea.Cmd
+
 	for {
 		if m.Waiting() && awaited == 0 {
 			return m, nil
+		}
+		if !m.Waiting() {
+			for _, c := range held {
+				start(c, true)
+			}
+			held = nil
 		}
 		if running == 0 {
 			return m, ErrStalled
@@ -124,7 +136,13 @@ func Drive(ctx context.Context, m Model, cmd tea.Cmd, opts ...Option) (Model, er
 			m = nm
 			// What a re-poll starts on a waiting model is more re-polling.
 			// Once the model is busy again its commands count like any other.
-			start(cmd, m.Waiting() && (ev.idle || cfg.recurring(ev.msg)))
+			if m.Waiting() && (ev.idle || cfg.recurring(ev.msg)) {
+				if cmd != nil {
+					held = append(held, cmd)
+				}
+				continue
+			}
+			start(cmd, false)
 		}
 	}
 }
@@ -204,6 +222,11 @@ func Prepare(ctx context.Context, m app.Model, sel app.Selection) (app.Model, er
 	if err != nil {
 		return m, err
 	}
+	return Select(ctx, m, sel)
+}
+
+// Select takes a model that has run its Init to the plan preview of sel.
+func Select(ctx context.Context, m app.Model, sel app.Selection) (app.Model, error) {
 	for step := 0; step < maxSelectionSteps; step++ {
 		next, cmd, done, err := m.ApplySelection(sel)
 		if err != nil || done {
@@ -214,4 +237,27 @@ func Prepare(ctx context.Context, m app.Model, sel app.Selection) (app.Model, er
 		}
 	}
 	return m, errors.New("headless: the selection did not reach the plan preview")
+}
+
+// Start starts a fresh model and takes it past its prerequisites, to where
+// the TUI shows its menu (or offers a run in flight): the repository and its
+// runs have been read and nothing has been chosen. A blocking prerequisite is
+// the error. Uncommitted changes are accepted only as the unresolved files of
+// a cherry-pick in progress, which is how a run held on a conflict looks.
+func Start(ctx context.Context, m app.Model) (app.Model, error) {
+	m, err := Run(ctx, m, m.Init())
+	if err != nil {
+		return m, err
+	}
+	next, cmd, dirty, err := m.PassPrereqs()
+	if err != nil {
+		return m, err
+	}
+	if m, err = Run(ctx, next, cmd); err != nil {
+		return m, err
+	}
+	if dirty != nil && !m.PickInProgress() {
+		return m, dirty
+	}
+	return m, nil
 }

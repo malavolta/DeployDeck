@@ -53,15 +53,13 @@ func (m Model) ApplySelection(sel Selection) (next Model, cmd tea.Cmd, done bool
 	}
 
 	switch m.state {
-	case StateError:
-		return m, nil, false, m.err
-	case StatePrereqCheck:
-		if blockers := blockingPrereqs(m.checks); blockers != "" {
-			return m, nil, false, errors.New(blockers)
+	case StateError, StatePrereqCheck:
+		next, cmd, dirty, err := m.PassPrereqs()
+		if err == nil && dirty != nil {
+			// A plan is never built over uncommitted changes.
+			return m, nil, false, dirty
 		}
-		// Without a checker the caller reports the prerequisites itself.
-		next, cmd = m.send(prereqDoneMsg{})
-		return next, cmd, false, nil
+		return next, cmd, false, err
 	}
 
 	if err := validateTarget(m.deps.Config, sel.Target); err != nil {
@@ -143,6 +141,46 @@ func blockingPrereqs(checks []prereq.PrereqCheck) string {
 	}
 	return "blocking prerequisites: " + strings.Join(parts, "; ")
 }
+
+// prereqWorkingTree is the prerequisite a cherry-pick stopped on a conflict
+// always fails: its unresolved files are uncommitted changes.
+const prereqWorkingTree = "working tree"
+
+// PassPrereqs takes a model that waits on the prerequisite check past it, to
+// the main menu, where the startup reads the repository and its runs. A
+// blocker is the error and leaves the model as it was, with one exception:
+// uncommitted changes alone are let through and returned as dirty, because a
+// run held on a conflict cannot be resumed otherwise. Only once the startup
+// has run can the caller tell that conflict (PickInProgress) from someone's
+// changes, and it must refuse the second. A model already past the check is
+// returned untouched.
+func (m Model) PassPrereqs() (next Model, cmd tea.Cmd, dirty, err error) {
+	switch m.state {
+	case StateError:
+		return m, nil, nil, m.err
+	case StatePrereqCheck:
+	default:
+		return m, nil, nil, nil
+	}
+	if !m.Waiting() {
+		return m, nil, nil, errNotWaiting
+	}
+	if blockers := blockingPrereqs(m.checks); blockers != "" {
+		for _, c := range m.checks {
+			if c.Status == prereq.StatusBlocking && c.Name != prereqWorkingTree {
+				return m, nil, nil, errors.New(blockers)
+			}
+		}
+		dirty = errors.New(blockers)
+	}
+	// Without a checker the caller reports the prerequisites itself.
+	next, cmd = m.send(prereqDoneMsg{})
+	return next, cmd, dirty, nil
+}
+
+// PickInProgress reports whether the startup found the repository in the
+// middle of a cherry-pick.
+func (m Model) PickInProgress() bool { return m.repoState.InProgress }
 
 // validateTarget refuses a target the target screen could not confirm, naming
 // the ones it could.
@@ -390,7 +428,10 @@ type Outcome struct {
 	PRURL           string          `json:"prUrl,omitempty"`
 	CompareURL      string          `json:"compareUrl,omitempty"`
 	ReportPath      string          `json:"reportPath,omitempty"`
-	Error           string          `json:"error,omitempty"`
+	// Branch is the branch a command that ran or resumed the run left the
+	// repository on. The model does not know it: the command fills it in.
+	Branch string `json:"branch,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
 // OutcomeCommit is one commit of the plan.
@@ -559,30 +600,40 @@ func (m Model) holdReason() string {
 	return holdAwaitingDecision
 }
 
-// allowedActions are the decisions the current screen accepts.
+// allowedActions are the decisions the current screen accepts from a program.
+// Each one is a key of the screen (ApplyAction); a screen that only offers to
+// leave, or to type a confirmation, accepts none. There is no abort once the
+// picks are done: a run nobody resumes simply stays where it is.
 func (m Model) allowedActions() []string {
 	switch m.state {
 	case StateBranchCollision:
 		return []string{ActionReuse, ActionRecreate, ActionAbort}
-	case StateCherryPickConflict, StateDeltaGeneration, StateQueueReview, StateValidationStart:
+	case StateCherryPickConflict:
 		return []string{ActionContinue, ActionAbort}
-	case StatePickVerification:
-		if !m.DeltaAllowed() {
-			return []string{ActionAbort}
-		}
-		return []string{ActionContinue, ActionAbort}
+	case StatePickVerification, StateQueueReview:
+		return []string{ActionContinue}
 	case StatePackageReview:
-		if m.summary.Empty && !m.emptyConfirmed {
-			return []string{ActionOverride, ActionAbort}
+		switch {
+		case m.standaloneMode == "delta":
+			// The package is all a standalone delta produces.
+			return nil
+		case m.summary.Empty && !m.emptyConfirmed:
+			return []string{ActionOverride}
 		}
-		return []string{ActionContinue, ActionAbort}
+		return []string{ActionContinue}
 	case StateSucceeded:
-		if m.plan.PromotionBranch != "" {
+		// Not during the inline branch delete, which owns every key there.
+		if m.plan.PromotionBranch != "" && m.cleanupPhase == cleanupIdle {
 			return []string{ActionContinue}
 		}
 	case StatePushPreparation:
-		if m.pushPhase == pushConfirm || m.pushPhase == pushReady || m.pushPhase == pushPRConfirm {
+		switch m.pushPhase {
+		case pushConfirm:
 			return []string{ActionContinue}
+		case pushReady, pushPRConfirm:
+			if m.prURL == "" && m.authState == github.AuthAuthenticated {
+				return []string{ActionContinue}
+			}
 		}
 	}
 	return nil

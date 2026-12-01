@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -79,6 +80,34 @@ func emitOutcome(w io.Writer, command string, out app.Outcome, asJSON bool) erro
 	return nil
 }
 
+// errNoAgentDeps is what a command built without its composition fails with.
+var errNoAgentDeps = errors.New("no flow dependencies configured")
+
+// leaveRun is the outcome of a command that ran or resumed a run and is about
+// to exit: where the run stands and the branch the repository is left on. A
+// run that ended is taken off its promotion branch first; one that waits
+// keeps it checked out for the resume.
+func leaveRun(ctx context.Context, m app.Model) app.Outcome {
+	out := m.Outcome()
+	out.Branch = m.LeaveRun(ctx)
+	return out
+}
+
+// interruptedOutcome is the error outcome of a command whose run was cut
+// short (an interrupt, or a flow that stopped moving). Whatever the run
+// already did stays done, so the outcome names it.
+func interruptedOutcome(ctx context.Context, m app.Model, err error) app.Outcome {
+	at := m.Outcome()
+	msg := err.Error()
+	if ctx.Err() != nil {
+		msg = "interrupted: " + msg
+	}
+	if at.RunID != "" {
+		msg += " (run " + at.RunID + ")"
+	}
+	return app.Outcome{Status: app.StatusError, Ticket: at.Ticket, Target: at.Target, RunID: at.RunID, Error: msg}
+}
+
 // renderOutcome writes the human-readable form of out: one labelled line per
 // field that has a value, lists indented under their label.
 func renderOutcome(w io.Writer, out app.Outcome) {
@@ -125,6 +154,7 @@ func renderOutcome(w io.Writer, out app.Outcome) {
 	line("PR", out.PRURL)
 	line("Compare", out.CompareURL)
 	line("Report", out.ReportPath)
+	line("HEAD", out.Branch)
 	line("Error", out.Error)
 }
 

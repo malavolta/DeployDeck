@@ -11,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/malavolta/DeployDeck/internal/app"
+	"github.com/malavolta/DeployDeck/internal/prereq"
 )
 
 // fake is a model whose behavior each test scripts: update decides what a
@@ -191,6 +192,69 @@ func TestDrive_ARecurringTickDoesNotKeepItAlive(t *testing.T) {
 	}
 }
 
+// What the re-poll of a waiting model starts must not run at all: it would
+// still be at work when the caller takes its next step (an action, a
+// checkout) over the same repository.
+func TestDrive_ARecurringTickOfAWaitingModelStartsNothing(t *testing.T) {
+	var polls atomic.Int32
+	poll := func() tea.Msg {
+		polls.Add(1)
+		return "poll"
+	}
+	slow := func() tea.Msg {
+		time.Sleep(30 * time.Millisecond)
+		return "result"
+	}
+	m := fake{update: func(f fake, msg tea.Msg) (fake, tea.Cmd) {
+		if isTick(msg) {
+			return f, poll
+		}
+		return f, nil
+	}}
+
+	// The tick lands while a result is still due.
+	got, err := drive(t, context.Background(), m, tea.Batch(slow, func() tea.Msg { return tick{} }), WithRecurring(isTick))
+	if err != nil {
+		t.Fatalf("Drive: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := polls.Load(); n != 0 {
+		t.Errorf("the re-poll of a waiting model ran %d time(s)", n)
+	}
+	if !reflect.DeepEqual(got.seen, []string{"result"}) {
+		t.Errorf("messages = %v, want only the result", got.seen)
+	}
+}
+
+// A re-poll held back while the model waited starts again when a result still
+// due puts the model back to work.
+func TestDrive_AHeldBackTickResumesWhenTheModelIsBusyAgain(t *testing.T) {
+	slow := func() tea.Msg {
+		time.Sleep(30 * time.Millisecond)
+		return "busy"
+	}
+	m := fake{
+		update: func(f fake, msg tea.Msg) (fake, tea.Cmd) {
+			if isTick(msg) {
+				return f, send("poll")
+			}
+			return f, nil
+		},
+		// Waits until "busy" lands, then works until its poll reports.
+		waiting: func(f fake) bool {
+			return len(f.seen) == 0 || f.seen[len(f.seen)-1] == "poll"
+		},
+	}
+
+	got, err := drive(t, context.Background(), m, tea.Batch(slow, func() tea.Msg { return tick{} }), WithRecurring(isTick))
+	if err != nil {
+		t.Fatalf("Drive: %v", err)
+	}
+	if !reflect.DeepEqual(got.seen, []string{"busy", "poll"}) {
+		t.Errorf("messages = %v, want the held-back poll to run once the model was busy", got.seen)
+	}
+}
+
 func TestDrive_ATickKeepsABusyModelMoving(t *testing.T) {
 	// A model that is not waiting advances on its ticks, as the validation
 	// poll does: they must be followed, and what they start is awaited.
@@ -304,5 +368,33 @@ func TestPrepare_SelectionErrorsComeBack(t *testing.T) {
 	}
 	if got.State() != app.StateMainMenu {
 		t.Errorf("state = %v, want the main menu the selection was refused on", got.State())
+	}
+}
+
+func TestStart_TakesAFreshModelPastItsPrerequisites(t *testing.T) {
+	got, err := Start(context.Background(), app.New(app.Deps{}))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if got.State() != app.StateMainMenu || !got.Waiting() || got.PickInProgress() {
+		t.Errorf("state = %v waiting = %v", got.State(), got.Waiting())
+	}
+
+	// From there the selection goes on as Prepare does.
+	_, err = Select(context.Background(), got, app.Selection{Ticket: "PROJ-1", Target: "UAT"})
+	if err == nil || err.Error() != `unknown target "UAT"; no target is configured` {
+		t.Fatalf("Select: err = %v", err)
+	}
+}
+
+func TestStart_AFailedPrerequisiteCheckIsTheError(t *testing.T) {
+	deps := app.Deps{NewChecker: func() (*prereq.Checker, error) { return nil, errors.New("checker unavailable") }}
+
+	got, err := Start(context.Background(), app.New(deps))
+	if err == nil || err.Error() != "checker unavailable" {
+		t.Fatalf("err = %v", err)
+	}
+	if got.State() != app.StateError {
+		t.Errorf("state = %v, want the error screen", got.State())
 	}
 }

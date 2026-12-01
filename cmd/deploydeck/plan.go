@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -67,21 +66,15 @@ func newPlanCmd(deps Deps) *cobra.Command {
 	return cmd
 }
 
-// planOutcome runs the flow rooted at dir up to the plan preview of args and
-// returns where it stopped. Every failure (a missing flag, the
-// configuration, a prerequisite, a choice that cannot be made) is an outcome
-// with status error.
-func planOutcome(ctx context.Context, dir string, compose func(string) (app.Deps, func(), error), args planArgs) app.Outcome {
+// selection turns the flags into the choices of the flow, or names the
+// required ones that are missing.
+func (args planArgs) selection() (app.Selection, error) {
 	sel := app.Selection{
 		Ticket:  strings.TrimSpace(args.Ticket),
 		Target:  strings.TrimSpace(args.Target),
 		Source:  strings.TrimSpace(args.Source),
 		Commits: args.Commits,
 	}
-	fail := func(err error) app.Outcome {
-		return app.Outcome{Status: app.StatusError, Ticket: sel.Ticket, Target: sel.Target, Error: err.Error()}
-	}
-
 	var missing []string
 	if sel.Ticket == "" {
 		missing = append(missing, "--ticket")
@@ -91,14 +84,28 @@ func planOutcome(ctx context.Context, dir string, compose func(string) (app.Deps
 	}
 	switch len(missing) {
 	case 0:
+		return sel, nil
 	case 1:
-		return fail(fmt.Errorf("required flag %s not set", missing[0]))
-	default:
-		return fail(fmt.Errorf("required flags %s not set", strings.Join(missing, ", ")))
+		return sel, fmt.Errorf("required flag %s not set", missing[0])
+	}
+	return sel, fmt.Errorf("required flags %s not set", strings.Join(missing, ", "))
+}
+
+// planOutcome runs the flow rooted at dir up to the plan preview of args and
+// returns where it stopped. Every failure (a missing flag, the
+// configuration, a prerequisite, a choice that cannot be made) is an outcome
+// with status error.
+func planOutcome(ctx context.Context, dir string, compose func(string) (app.Deps, func(), error), args planArgs) app.Outcome {
+	sel, err := args.selection()
+	fail := func(err error) app.Outcome {
+		return app.Outcome{Status: app.StatusError, Ticket: sel.Ticket, Target: sel.Target, Error: err.Error()}
+	}
+	if err != nil {
+		return fail(err)
 	}
 
 	if compose == nil {
-		return fail(errors.New("no flow dependencies configured"))
+		return fail(errNoAgentDeps)
 	}
 	deps, cleanup, err := compose(dir)
 	if cleanup != nil {
