@@ -133,6 +133,10 @@ type Record struct {
 	DestructiveChangesPath string `json:"destructiveChangesPath,omitempty"`
 	// OriginalBranch is the branch checked out when the run started.
 	OriginalBranch string `json:"originalBranch,omitempty"`
+	// BranchHead is the commit the promotion branch pointed at the last time
+	// the run came to rest. A branch that moved since is no longer what the
+	// run built and validated.
+	BranchHead string `json:"branchHead,omitempty"`
 }
 
 // Writer persists run records under baseDir/.deploydeck/runs/. baseDir is

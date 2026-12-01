@@ -41,7 +41,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// flow waiting on; a no-op unless the run was launched in automatic mode.
 	nm, cmd = nm.settle(m, msg, cmd)
 	// Where the run came to rest is what another process resumes from.
-	nm = nm.persistHold()
+	nm = nm.persistHold(m)
 	if was || !nm.spinnerActive() || nm.spinning {
 		return nm, cmd
 	}
@@ -778,11 +778,13 @@ func (m Model) onReuseReady(msg reuseReadyMsg) (tea.Model, tea.Cmd) {
 		rec.UpdatedAt = now
 		// This launch decides how the reused run continues if it is resumed.
 		rec.Auto = m.pilot.auto
-		rec.HoldPoint = ""
+		rec.HoldPoint, rec.BranchHead = "", ""
 		rec.Reused = true
 		rec.SourceBranch = m.source.Name
-		if m.originalBranch != "" {
-			rec.OriginalBranch = m.originalBranch
+		if rec.OriginalBranch == "" {
+			// Where the run began stays: this launch may itself have started
+			// on the promotion branch an earlier one left checked out.
+			rec.OriginalBranch = m.runStartBranch()
 		}
 		if collided {
 			// The earlier run takes this one over.

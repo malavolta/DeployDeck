@@ -49,7 +49,7 @@ func (m Model) ApplyAction(action string, confirmRecreate bool) (Model, tea.Cmd,
 	}
 
 	next, cmd := m.pressAction(action)
-	if cmd == nil && next.state == m.state && next.pushPhase == m.pushPhase {
+	if cmd == nil && next.state == m.state && next.pushPhase == m.pushPhase && next.emptyConfirmed == m.emptyConfirmed {
 		// The key did nothing: the screen's notice says why.
 		reason := next.notice
 		if reason == "" {
@@ -60,7 +60,9 @@ func (m Model) ApplyAction(action string, confirmRecreate bool) (Model, tea.Cmd,
 	return next, cmd, nil
 }
 
-// pressAction presses the keys of an action the current screen allows.
+// pressAction presses the keys of an action the current screen allows, and
+// only keys of that screen: what comes after it is the pilot's to confirm, or
+// the next action's.
 func (m Model) pressAction(action string) (Model, tea.Cmd) {
 	switch m.state {
 	case StateBranchCollision:
@@ -79,9 +81,7 @@ func (m Model) pressAction(action string) (Model, tea.Cmd) {
 		return m.send(keyRune('c'))
 	case StatePackageReview:
 		if action == ActionOverride {
-			// Override, then confirm the package it unblocks.
-			next, _ := m.send(keyRune('o'))
-			return next.send(keyEnter)
+			return m.send(keyRune('o'))
 		}
 		return m.send(keyEnter)
 	case StateSucceeded:

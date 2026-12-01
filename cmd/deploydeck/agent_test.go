@@ -129,3 +129,68 @@ func TestEmitOutcome_ExitStatusFollowsTheOutcome(t *testing.T) {
 		t.Errorf("JSON = %q", out.String())
 	}
 }
+
+// TestExecute_FlagErrorsAreJSONUnderJSON: a flag cobra itself refuses is
+// reported like any other failure of a --json command, as the document on
+// standard output with exit status 1. Without --json cobra's error is
+// untouched.
+func TestExecute_FlagErrorsAreJSONUnderJSON(t *testing.T) {
+	run := func(args ...string) (stdout, stderr string, err error) {
+		var out, errOut bytes.Buffer
+		root := newRootCmd(Deps{})
+		root.SetOut(&out)
+		root.SetErr(&errOut)
+		err = execute(context.Background(), root, args)
+		return out.String(), errOut.String(), err
+	}
+	const outcomeDoc = "{\n  \"status\": \"error\",\n  \"error\": \"unknown flag: --bogus\"\n}\n"
+	const errorDoc = "{\n  \"error\": \"unknown flag: --bogus\"\n}\n"
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"promote", "--bogus", "--json"}, outcomeDoc},
+		{[]string{"promote", "--json", "--bogus"}, outcomeDoc},
+		{[]string{"promote", "--ticket", "PROJ-1", "--bogus", "--json=true"}, outcomeDoc},
+		{[]string{"resume", "--run", "r1", "--bogus", "--json"}, outcomeDoc},
+		{[]string{"plan", "--bogus", "--json"}, outcomeDoc},
+		// The read-only commands keep their own error document.
+		{[]string{"runs", "list", "--bogus", "--json"}, errorDoc},
+		{[]string{"doctor", "--bogus", "--json"}, errorDoc},
+	} {
+		stdout, stderr, err := run(tc.args...)
+		var ee exitError
+		if !errors.As(err, &ee) || ee.code != 1 || exitCodeFor(err) != 1 {
+			t.Errorf("%v: err = %v, want exit status 1 with nothing left to print", tc.args, err)
+		}
+		if stdout != tc.want || stderr != "" {
+			t.Errorf("%v: stdout = %q, stderr = %q\nwant stdout %q and nothing on stderr", tc.args, stdout, stderr, tc.want)
+		}
+	}
+
+	// Without --json, and with --json=false or only after "--", the error is
+	// cobra's own, exactly as a bare Execute reports it.
+	for _, args := range [][]string{
+		{"promote", "--bogus"},
+		{"promote", "--bogus", "--json=false"},
+		{"resume", "--bogus", "--", "--json"},
+		{"doctor", "--bogus"},
+		{"runs", "list", "--bogus"},
+	} {
+		var wantOut, wantErrOut bytes.Buffer
+		plain := newRootCmd(Deps{})
+		plain.SetOut(&wantOut)
+		plain.SetErr(&wantErrOut)
+		plain.SetArgs(args)
+		wantErr := plain.ExecuteContext(context.Background())
+
+		stdout, stderr, err := run(args...)
+		if err == nil || wantErr == nil || err.Error() != wantErr.Error() || err.Error() != "unknown flag: --bogus" || exitCodeFor(err) != 1 {
+			t.Errorf("%v: err = %v, want cobra's %v", args, err, wantErr)
+		}
+		if stdout != wantOut.String() || stderr != wantErrOut.String() {
+			t.Errorf("%v: output changed:\nstdout %q, was %q\nstderr %q, was %q", args, stdout, wantOut.String(), stderr, wantErrOut.String())
+		}
+	}
+}

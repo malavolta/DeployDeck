@@ -15,10 +15,11 @@ import (
 )
 
 // Resuming a held run from another process. The record names the screen the
-// run waits on; the run is brought back there by running again the last step
-// that needs no decision, so what that step computes (verification, package
-// summary, queue, report, PR data) is never stored. Nothing that reaches
-// outside the repository runs before the user, or an agent, presses a key.
+// run waits on; the run is brought back to that screen by running again the
+// steps that lead to it and decide nothing, so what they compute
+// (verification, package summary, queue, report, PR data) is never stored.
+// Nothing that reaches outside the repository runs before the user, or an
+// agent, presses a key.
 
 // holdResumed is why the pilot of a resumed run waits.
 const holdResumed = "run reanudado: confirma para continuar"
@@ -32,7 +33,15 @@ type holdSnapshot struct {
 	reused                  bool
 	emptyOverride           bool
 	packageXML, destructive string
+	// head is the commit of the promotion branch when the run came to rest.
+	head string
 }
+
+// refusal is why a run cannot be resumed: in the TUI's words and, for a
+// program that reads the outcome, in English.
+type refusal struct{ es, en string }
+
+func (r refusal) Error() string { return r.es }
 
 // resumeState is a resume on its way to the screen it rebuilds, and what the
 // rebuilt screen still owes.
@@ -43,8 +52,8 @@ type resumeState struct {
 	err error
 	// emptyOverride is given back to the package once its delta is rebuilt.
 	emptyOverride bool
-	// toQueue: an automatic run that was held past the package review walks
-	// back to the queue by itself.
+	// toQueue: a run that was held past the package review walks back to the
+	// queue by itself.
 	toQueue bool
 	// commentOwed: the rebuilt result screen held back the validation comment
 	// of its PR. The key that continues the run posts it.
@@ -163,8 +172,9 @@ func (m Model) holdAt() (point string, rest bool) {
 }
 
 // persistHold writes where the run rests to its record. It runs after every
-// message and touches the record only when what it says would change.
-func (m Model) persistHold() Model {
+// message and touches the record only when what it says would change. prev is
+// the model before the message.
+func (m Model) persistHold(prev Model) Model {
 	if m.deps.Runs == nil || m.runID == "" || m.standaloneMode != "" {
 		return m
 	}
@@ -180,7 +190,18 @@ func (m Model) persistHold() Model {
 		emptyOverride: m.emptyConfirmed,
 		packageXML:    m.plan.PackageXMLPath,
 		destructive:   m.plan.DestructiveChangesPath,
+		head:          m.held.head,
 	}
+	// The branch is read when the run comes to rest, not on every message of
+	// a screen it already rests on. A record written before the head was
+	// stored is left as it is while the run rests where that record says:
+	// resuming it changes nothing.
+	prevPoint, prevRest := prev.holdAt()
+	arrived := !prevRest || prevPoint != point || prev.runID != m.runID
+	if want == m.held && (!arrived || m.held.head == "") {
+		return m
+	}
+	want.head = m.restingHead(point)
 	if want == m.held {
 		return m
 	}
@@ -192,6 +213,7 @@ func (m Model) persistHold() Model {
 		rec.HoldPoint = want.point
 		rec.Pushed, rec.Reused, rec.EmptyOverride = want.pushed, want.reused, want.emptyOverride
 		rec.PackageXMLPath, rec.DestructiveChangesPath = want.packageXML, want.destructive
+		rec.BranchHead = want.head
 		if err := m.deps.Runs.Save(rec); err != nil {
 			return m
 		}
@@ -211,7 +233,50 @@ func snapshotOf(rec runs.Record) holdSnapshot {
 		emptyOverride: rec.EmptyOverride,
 		packageXML:    rec.PackageXMLPath,
 		destructive:   rec.DestructiveChangesPath,
+		head:          rec.BranchHead,
 	}
+}
+
+// restingHead is the commit the run's branch points at while it rests on
+// point: what a later resume must still find there. For a collision it is the
+// branch the run collided with. Empty when the run ended or it cannot be read.
+func (m Model) restingHead(point string) string {
+	g := m.deps.Git
+	branch := m.plan.PromotionBranch
+	if branch == "" {
+		branch = m.branchName
+	}
+	if g == nil || point == "" || branch == "" {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(m.ctx(), resumeDetectTimeout)
+	defer cancel()
+	head, ok, err := g.BranchHead(ctx, m.deps.GitRoot, branch)
+	if err != nil || !ok {
+		return ""
+	}
+	return head
+}
+
+// runStartBranch is the branch a new run's record says it began on. A process
+// started on the promotion branch of a held run was left there by that run,
+// not by the user: its run began where that one did.
+func (m Model) runStartBranch() string {
+	start := m.originalBranch
+	if start == "" || m.deps.Runs == nil {
+		return start
+	}
+	stored, err := m.deps.Runs.List()
+	if err != nil {
+		return start
+	}
+	for _, rec := range stored {
+		held := rec.Mode == "" && rec.HoldPoint != "" && !isBareCollision(rec)
+		if held && rec.OriginalBranch != "" && git.RenderBranchName(m.deps.Config.BranchFormat, rec.Ticket, rec.Target) == start {
+			return rec.OriginalBranch
+		}
+	}
+	return start
 }
 
 // newRunRecord is the record a run starts with, at branch creation, at a
@@ -233,7 +298,7 @@ func (m Model) newRunRecord(runID, phase string) runs.Record {
 		TestLevel:      m.plan.TestLevel,
 		Auto:           m.pilot.auto,
 		SourceBranch:   m.source.Name,
-		OriginalBranch: m.originalBranch,
+		OriginalBranch: m.runStartBranch(),
 	}
 }
 
@@ -264,6 +329,7 @@ func (m Model) recordCollision() Model {
 	}
 	rec := m.newRunRecord(id, "")
 	rec.HoldPoint = holdPointOf(StateBranchCollision)
+	rec.BranchHead = m.restingHead(rec.HoldPoint)
 	if err := m.deps.Runs.Save(rec); err != nil {
 		return m
 	}
@@ -426,8 +492,9 @@ func (m Model) refuseResume(runID string, err error) Model {
 }
 
 // resumeCheckCmd checks that rec can be rebuilt and prepares the repository:
-// the job's report is read first, then the promotion branch is checked out,
-// so a refused resume leaves the working tree as it found it.
+// the job's report is read first, then the promotion branch is compared with
+// what the run left and checked out, so a refused resume leaves the working
+// tree as it found it.
 func (m Model) resumeCheckCmd(rec runs.Record) tea.Cmd {
 	g, dir, ctx := m.deps.Git, m.deps.GitRoot, m.ctx()
 	restored := m.restoreRun(rec)
@@ -458,23 +525,30 @@ func (m Model) resumeCheckCmd(rec runs.Record) tea.Cmd {
 			}
 		}
 		if g != nil {
-			msg.err = checkoutHeldBranch(ctx, g, dir, branch, step == resumeByBranch)
+			msg.err = checkoutHeldBranch(ctx, g, dir, rec, branch, step == resumeByBranch)
 		}
 		return msg
 	}
 }
 
-// checkoutHeldBranch makes sure the promotion branch of a held run is still
-// there and checked out. A collision only needs the branch to exist, locally
-// or on origin: it is what the run collided with.
-func checkoutHeldBranch(ctx context.Context, g *git.Service, dir, branch string, collision bool) error {
-	gone := fmt.Errorf("la rama %s ya no existe", branch)
+// checkoutHeldBranch makes sure the promotion branch of the held run rec is
+// still there, still what the run left, and checked out. A collision only
+// needs the branch to exist, locally or on origin, as the refs say (nothing
+// is fetched): it is what the run collided with.
+func checkoutHeldBranch(ctx context.Context, g *git.Service, dir string, rec runs.Record, branch string, collision bool) error {
+	gone := refusal{
+		es: fmt.Sprintf("la rama %s ya no existe", branch),
+		en: fmt.Sprintf("run %s cannot be resumed: branch %s no longer exists", rec.RunID, branch),
+	}
 	if collision {
 		exists, err := g.BranchExists(ctx, dir, branch)
-		if err == nil && !exists {
+		if err != nil {
+			return err
+		}
+		if !exists {
 			return gone
 		}
-		return err
+		return branchMoved(ctx, g, dir, rec, branch)
 	}
 	exists, err := g.LocalBranchExists(ctx, dir, branch)
 	if err != nil {
@@ -482,6 +556,9 @@ func checkoutHeldBranch(ctx context.Context, g *git.Service, dir, branch string,
 	}
 	if !exists {
 		return gone
+	}
+	if err := branchMoved(ctx, g, dir, rec, branch); err != nil {
+		return err
 	}
 	current, err := g.CurrentBranch(ctx, dir)
 	if err != nil {
@@ -502,6 +579,27 @@ func checkoutHeldBranch(ctx context.Context, g *git.Service, dir, branch string,
 			len(changed), strings.Join(firstN(changed, 3), ", "))
 	}
 	return g.Checkout(ctx, dir, branch)
+}
+
+// branchMoved refuses a run whose branch no longer points at the commit the
+// run left it on: another run recreated or extended it, so what this run
+// built and validated is not what a push would send. A record written before
+// the head was stored is not checked.
+func branchMoved(ctx context.Context, g *git.Service, dir string, rec runs.Record, branch string) error {
+	if rec.BranchHead == "" {
+		return nil
+	}
+	head, ok, err := g.BranchHead(ctx, dir, branch)
+	if err != nil {
+		return err
+	}
+	if !ok || head == rec.BranchHead {
+		return nil
+	}
+	return refusal{
+		es: fmt.Sprintf("la rama %s cambió después de que este run se detuvo; inicia una nueva promoción", branch),
+		en: fmt.Sprintf("run %s no longer matches branch %s: the branch changed after this run stopped; start a new promotion", rec.RunID, branch),
+	}
 }
 
 // firstN is the first n items, with "..." after them when there are more.
@@ -530,9 +628,9 @@ func (m Model) onResumeReady(msg resumeReadyMsg) (tea.Model, tea.Cmd) {
 	return m.restoreRun(msg.rec).rebuildHold(msg.rec, msg.report)
 }
 
-// rebuildHold re-enters the last step before the hold of rec. The pilot comes
-// back as the record and today's configuration decide, paused: the rebuilt
-// screen's own key continues the run.
+// rebuildHold brings the run back to the screen rec names, re-running what
+// leads to it. The pilot comes back as the record and today's configuration
+// decide, paused: the rebuilt screen's own key continues the run.
 func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, tea.Cmd) {
 	m.runID = rec.RunID
 	m.held = snapshotOf(rec)
@@ -545,8 +643,10 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 
 	switch resumeStepOf(rec) {
 	case resumeByBranch:
-		// Creating the branch again lands on the collision again.
-		return m.advancePlan()
+		// The collision as it was. Trying the branch again could create it
+		// and pick, were it gone from origin meanwhile.
+		m.state = StateBranchCollision
+		return m, nil
 	case resumeByVerification:
 		m.state = StateCherryPicking
 		return m, m.verifyCmd()
@@ -564,6 +664,10 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 		// PR. A resume reaches nothing outside: the comment waits for the key
 		// that continues the run (payOwedComment).
 		landed.resume.commentOwed = cmd != nil
+		if rec.HoldPoint == holdPointOf(StatePushPreparation) && landed.state == StateSucceeded {
+			// Held on the push confirmation: the result screen is on the way.
+			landed, _ = landed.advanceToPush()
+		}
 		return landed, nil
 	case resumeByPushConfirm:
 		return m.advanceToPush()
@@ -575,14 +679,14 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 		m.state = StatePushPreparation
 		return m, m.preparePRCmd()
 	}
-	past := rec.HoldPoint == holdPointOf(StateQueueReview) || rec.HoldPoint == holdPointOf(StateValidationStart)
-	m.resume.toQueue = m.pilot.auto && past
+	// Held past the package review: its confirmation is on the way.
+	m.resume.toQueue = rec.HoldPoint == holdPointOf(StateQueueReview) || rec.HoldPoint == holdPointOf(StateValidationStart)
 	return m.advanceVerification()
 }
 
 // continueResume finishes a rebuild that goes through the delta: the package
-// gets its override back and, for an automatic run that was held further on,
-// the queue is queried again. The queue is where it stops.
+// gets its override back and, for a run that was held further on, is
+// confirmed again and the queue queried. The queue is where it stops.
 func (m Model) continueResume(msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	if _, ok := msg.(deltaDoneMsg); !ok || (!m.resume.emptyOverride && !m.resume.toQueue) {
 		return m, cmd
@@ -596,10 +700,16 @@ func (m Model) continueResume(msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	if override && m.summary.Empty {
 		m.emptyConfirmed = true
 	}
-	if cp, ok := checkpointAt(m); !toQueue || !ok || cp.hold(m) != "" {
+	if !toQueue {
 		return m, cmd
 	}
+	// Whatever the package checkpoint would hold the pilot for was accepted
+	// when the run went past it. Only a package that is empty now, with no
+	// override, stays here.
 	m, next := m.confirmPackageReview()
+	if m.state != StateQueueReview {
+		return m, cmd
+	}
 	// Until the queue answers: without permission to read it the flow would
 	// start the validation by itself (onQueueDone).
 	m.resume.toQueue = true
@@ -654,5 +764,12 @@ func (m Model) ResumeRun(runID string) (Model, tea.Cmd, error) {
 	return next, cmd, nil
 }
 
-// ResumeErr is why the last resume was refused, nil when it was not.
-func (m Model) ResumeErr() error { return m.resume.err }
+// ResumeErr is why the last resume was refused, nil when it was not. A
+// refusal that has English wording for programs is returned in it.
+func (m Model) ResumeErr() error {
+	var r refusal
+	if errors.As(m.resume.err, &r) {
+		return errors.New(r.en)
+	}
+	return m.resume.err
+}

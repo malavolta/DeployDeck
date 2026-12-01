@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -279,6 +280,40 @@ func jsonFailure(cmd *cobra.Command, err error) error {
 	// The document is the report: neither cobra nor main prints it again.
 	cmd.SilenceErrors = true
 	if werr := writeJSONDoc(cmd.OutOrStdout(), jsonError{Error: err.Error()}); werr != nil {
+		return werr
+	}
+	return exitError{code: 1}
+}
+
+// wantsJSON reports whether --json is given on the command line args. A
+// "--json" after the "--" terminator is an argument, not the flag.
+func wantsJSON(args []string) bool {
+	on := false
+	for _, a := range args {
+		switch {
+		case a == "--":
+			return on
+		case a == "--json":
+			on = true
+		case strings.HasPrefix(a, "--json="):
+			v, err := strconv.ParseBool(strings.TrimPrefix(a, "--json="))
+			on = err == nil && v
+		}
+	}
+	return on
+}
+
+// outcomeCommands are the commands whose --json document is an app.Outcome.
+var outcomeCommands = map[string]bool{"plan": true, "promote": true, "resume": true, "delta": true, "validate": true}
+
+// jsonFlagError reports a flag error of cmd as the document its --json
+// failures have: an error outcome, or the error alone.
+func jsonFlagError(cmd *cobra.Command, err error) error {
+	if !outcomeCommands[cmd.Name()] {
+		return jsonFailure(cmd, err)
+	}
+	cmd.SilenceErrors = true
+	if werr := writeJSONDoc(cmd.OutOrStdout(), app.Outcome{Status: app.StatusError, Error: err.Error()}); werr != nil {
 		return werr
 	}
 	return exitError{code: 1}

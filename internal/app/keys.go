@@ -447,7 +447,11 @@ func (m Model) keyPushPreparation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case pushConfirm:
 		switch {
 		case key.Matches(msg, keys.Push):
-			return m.advancePush()
+			next, cmd := m.advancePush()
+			// A run resumed straight onto this confirmation still owes the
+			// comment its result screen would have posted.
+			next, owed := next.payOwedComment()
+			return next, tea.Batch(cmd, owed)
 		case key.Matches(msg, keys.Esc):
 			// Nothing was pushed yet: back to the result screen.
 			m.state = StateSucceeded

@@ -309,8 +309,13 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 			},
 			hold:   "branch_collision",
 			screen: "branch_collision",
-			rerun:  func(e *holdEnv, mk marks) bool { return e.git.since(mk.git, "fetch", "origin") == 1 },
-			keys:   []string{"r"},
+			// The collision is shown as it was: the branch is only looked up,
+			// never fetched or created again.
+			rerun: func(e *holdEnv, mk marks) bool {
+				return e.git.since(mk.git, "rev-parse", "--verify") > 0 &&
+					e.git.since(mk.git, "fetch") == 0 && e.git.since(mk.git, "cherry-pick") == 0
+			},
+			keys: []string{"r"},
 		},
 		{
 			name:   "pick verification",
@@ -379,8 +384,8 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 			setup:  func(e *holdEnv) { e.pushFails = true },
 			before: func(e *holdEnv) { e.pushFails = false },
 			hold:   "push_preparation",
-			// Back on the result screen: p opens the push confirmation again.
-			screen: "succeeded",
+			// Back on the push confirmation, through the report: p pushes.
+			screen: "push_preparation",
 			paused: true,
 			rerun:  func(e *holdEnv, mk marks) bool { return e.sf.since(mk.sf, "project", "deploy", "report") == 1 },
 			keys:   []string{"p"},
@@ -490,8 +495,8 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 }
 
 // TestResumeHold_ManualRun: a manual run held on the queue review comes back
-// on the package review (its last step that runs by itself is the delta), and
-// every later stop is recorded as the user walks through it.
+// on the queue review (the delta is generated and the queue queried again),
+// and every later stop is recorded as the user walks through it.
 func TestResumeHold_ManualRun(t *testing.T) {
 	e := newHoldEnv(t, flowConfig())
 	m := e.start()
@@ -506,20 +511,16 @@ func TestResumeHold_ManualRun(t *testing.T) {
 
 	gitMark, sfMark, ghMark := len(e.git.calls), len(e.sf.calls), len(e.gh.calls)
 	m = e.key(e.history(e.fresh()), "enter")
-	if m.State() != StatePackageReview {
-		t.Fatalf("a manual run resumes on the package review, got %v\n%s", m.State(), m.View())
+	if m.State() != StateQueueReview || e.record().HoldPoint != "queue_review" {
+		t.Fatalf("a manual run resumes on the screen it was held on, the queue review, got %v\n%s", m.State(), m.View())
 	}
 	if banner(m) != "" {
 		t.Fatalf("a manual run has no pilot to pause:\n%s", m.View())
 	}
-	if e.sf.since(sfMark, "sgd", "source", "delta") != 1 || e.outward(gitMark, sfMark, ghMark) != 0 {
-		t.Fatalf("the delta must be re-run and nothing else: %v", e.sf.calls[sfMark:])
+	if e.sf.since(sfMark, "sgd", "source", "delta") != 1 || e.sf.since(sfMark, "data", "query") != 1 || e.outward(gitMark, sfMark, ghMark) != 0 {
+		t.Fatalf("the delta and the queue query must be re-run and nothing else: %v", e.sf.calls[sfMark:])
 	}
 
-	m = e.key(m, "enter")
-	if m.State() != StateQueueReview || e.record().HoldPoint != "queue_review" {
-		t.Fatalf("enter should reach the queue review, got %v", m.State())
-	}
 	m = e.key(m, "enter")
 	if m.State() != StateSucceeded || e.record().HoldPoint != "succeeded" {
 		t.Fatalf("the validation should end on the result screen, got %v (%q)", m.State(), e.record().HoldPoint)
@@ -588,6 +589,41 @@ func TestResumeHold_BranchGoneIsRefused(t *testing.T) {
 	}
 	if o := m.Outcome(); o.Status != StatusError || !strings.Contains(o.Error, holdBranch) {
 		t.Fatalf("the outcome must carry the refusal: %+v", o)
+	}
+	if after := e.runJSON(rec.RunID); after != before {
+		t.Fatalf("a refused resume must leave the record untouched:\n%s\n---\n%s", before, after)
+	}
+	if e.git.since(gitMark, "checkout") != 0 {
+		t.Fatal("a refused resume must not check anything out")
+	}
+}
+
+// TestResumeHold_MovedBranchIsRefused: a branch that got a commit after the
+// run stopped is no longer what the run validated. The history says so, the
+// outcome says it in English, and the record stays as it was.
+func TestResumeHold_MovedBranchIsRefused(t *testing.T) {
+	e := newHoldEnv(t, holdConfig(config.CheckpointPush))
+	e.start()
+	rec := e.record()
+	if rec.HoldPoint != "succeeded" || rec.BranchHead != gitOutput(t, e.dir, "rev-parse", holdBranch) {
+		t.Fatalf("the record of a held run carries the branch head: %+v", rec)
+	}
+	gitRun(t, e.dir, "commit", "--allow-empty", "-m", "added by hand")
+	before := e.runJSON(rec.RunID)
+	gitRun(t, e.dir, "checkout", "main")
+
+	gitMark := len(e.git.calls)
+	m := e.key(e.history(e.fresh()), "enter")
+	if m.State() != StateRunHistory {
+		t.Fatalf("a refused resume stays on the history, got %v", m.State())
+	}
+	if v := m.View(); !strings.Contains(v, "no se puede reanudar") || !strings.Contains(v, "cambió después de que este run se detuvo") {
+		t.Fatalf("the history must say why the run cannot be resumed:\n%s", v)
+	}
+	want := "run " + rec.RunID + " no longer matches branch " + holdBranch +
+		": the branch changed after this run stopped; start a new promotion"
+	if o := m.Outcome(); o.Status != StatusError || o.Error != want {
+		t.Fatalf("outcome error = %q (%s)\nwant %q", o.Error, o.Status, want)
 	}
 	if after := e.runJSON(rec.RunID); after != before {
 		t.Fatalf("a refused resume must leave the record untouched:\n%s\n---\n%s", before, after)
@@ -874,6 +910,89 @@ func TestResumeHold_ReuseOverAnEarlierRunDropsTheCollisionRecord(t *testing.T) {
 	if strings.Join(got.Commits, ",") != "aaa,bbb" || len(got.CommitSubjects) != 2 || got.CommitSubjects[0] != "" ||
 		got.CommitSubjects[1] != "PROJ-1 add B" || !got.Reused || got.HoldPoint != "" || !got.CreatedAt.Equal(created) {
 		t.Fatalf("the earlier run must be extended in place: %+v", got)
+	}
+}
+
+// TestResumeHold_ReuseKeepsWhereTheEarlierRunBegan: a session opened on the
+// promotion branch a held run left checked out reuses that branch. The
+// collision's record and the merged one say the run began where the earlier
+// run did, not on the promotion branch; a record that never knew gets this
+// launch's branch.
+func TestResumeHold_ReuseKeepsWhereTheEarlierRunBegan(t *testing.T) {
+	branch := git.RenderBranchName(testConfig().BranchFormat, "PROJ-1", "UAT")
+	for _, tc := range []struct {
+		name, earlier, session, want string
+	}{
+		{"session on the held run's branch", "main", branch, "main"},
+		{"session on another branch", "main", "develop", "main"},
+		{"earlier record without the branch", "", "develop", "develop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := runs.NewWriter(t.TempDir())
+			prior := runs.Record{RunID: "PROJ-1-to-UAT-earlier", Ticket: "PROJ-1", Target: "UAT", Commits: []string{"aaa"}, PickTotal: 1,
+				Phase: "done", HoldPoint: "pick_verification", OriginalBranch: tc.earlier, CreatedAt: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)}
+			if err := w.Save(prior); err != nil {
+				t.Fatal(err)
+			}
+			picked := discovered("bbb", "bbb", "PROJ-1 add B", false)
+
+			m := planPreview(Deps{Dir: "/repo", Config: testConfig(), Runs: w})
+			m.originalBranch = tc.session
+			m.plan.SelectedCommits = []git.DiscoveredCommit{picked}
+			m.runs = []runs.Record{prior}
+			m, _ = press(m, "enter")
+			m, _ = send(m, branchCreatedMsg{err: git.ErrPromotionBranchExists})
+			if m.State() != StateBranchCollision {
+				t.Fatalf("want the collision, got %v", m.State())
+			}
+			if tc.session == branch {
+				collision, err := w.Load(m.runID)
+				if err != nil || collision.OriginalBranch != tc.want {
+					t.Fatalf("the collision's record starts on %q, want %q (err %v)", collision.OriginalBranch, tc.want, err)
+				}
+			}
+
+			m, _ = send(m, reuseReadyMsg{ffResult: git.FFUpToDate, remaining: []git.DiscoveredCommit{picked}})
+			recs, _ := w.List()
+			if len(recs) != 1 || recs[0].RunID != prior.RunID || m.runID != prior.RunID {
+				t.Fatalf("only the earlier run must remain: %+v (runID %q)", recs, m.runID)
+			}
+			if got := recs[0].OriginalBranch; got != tc.want {
+				t.Fatalf("the merged record starts on %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestResumeHold_PushConfirmationPaysTheOwedComment: a run held on the push
+// confirmation is rebuilt there, past the result screen whose key would have
+// posted the validation comment. The push key posts it, once, and pushes.
+func TestResumeHold_PushConfirmationPaysTheOwedComment(t *testing.T) {
+	e := newHoldEnv(t, gated(flowConfig()))
+	m := e.start()
+	for _, k := range []string{"enter", "enter", "enter", "p"} {
+		m = e.key(m, k)
+	}
+	if rec := e.record(); m.State() != StatePushPreparation || rec.HoldPoint != "push_preparation" || rec.Pushed {
+		t.Fatalf("want the run held on the push confirmation, got %v: %+v", m.State(), rec)
+	}
+
+	// The PR appears between the two processes.
+	e.openPR = true
+	gitRun(t, e.dir, "checkout", "main")
+	h := e.history(e.fresh())
+	gitMark, sfMark, ghMark := len(e.git.calls), len(e.sf.calls), len(e.gh.calls)
+	m = e.key(h, "enter")
+	if m.State() != StatePushPreparation || m.pushPhase != pushConfirm || e.record().HoldPoint != "push_preparation" {
+		t.Fatalf("resumed on %v (push phase %v), want the push confirmation\n%s", m.State(), m.pushPhase, m.View())
+	}
+	if n := e.outward(gitMark, sfMark, ghMark); n != 0 {
+		t.Fatalf("a resume must not push or comment before a key, got %d such calls", n)
+	}
+
+	m = e.key(m, "p")
+	if pushes, comments := e.git.since(gitMark, "push"), e.gh.since(ghMark, "pr", "comment"); pushes != 1 || comments != 1 || !e.record().Pushed {
+		t.Fatalf("p pushes and posts the owed comment once: %d push(es), %d comment(s)\n%s", pushes, comments, m.View())
 	}
 }
 

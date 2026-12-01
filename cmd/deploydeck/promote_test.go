@@ -52,7 +52,33 @@ automation:
   <types><members>A</members><name>ApexClass</name></types>
   <version>59.0</version>
 </Package>`
+	agentEmptyPackageXML = `<?xml version="1.0" encoding="UTF-8"?>
+<Package xmlns="http://soap.sforce.com/2006/04/metadata">
+  <version>59.0</version>
+</Package>`
+	agentDestructiveXML = `<?xml version="1.0" encoding="UTF-8"?>
+<Package xmlns="http://soap.sforce.com/2006/04/metadata">
+  <types><members>Old</members><name>ApexClass</name></types>
+  <version>59.0</version>
+</Package>`
 )
+
+// agentStopsConfig is an automatic UAT that stops at stops, a
+// comma-separated list of automation.stops entries.
+func agentStopsConfig(stops string) string {
+	return `branches:
+  uat: UAT
+sandboxes:
+  UAT:
+    alias: UAT_SBX
+    testLevel: RunLocalTests
+ticketPatterns:
+  - "PROJ-[0-9]+"
+automation:
+  mode: auto
+  stops: [` + stops + `]
+`
+}
 
 // agentEnv is one repository with a bare origin and the fake tools around it.
 // It is the runner of every tool: git runs for real, sf and gh are scripted.
@@ -74,6 +100,10 @@ type agentEnv struct {
 	originURL string
 	// onValidate runs when the validation is started.
 	onValidate func()
+	// emptyPackage: sgd generates a package.xml with no component.
+	emptyPackage bool
+	// destructive: sgd also generates a destructiveChanges.xml.
+	destructive bool
 }
 
 // agentRepo says what the repository holds besides the ticket's two commits.
@@ -82,6 +112,9 @@ type agentRepo struct {
 	conflict bool
 	// collision: the promotion branch already exists locally.
 	collision bool
+	// config is the deploydeck.yaml of the repository; agentConfigYAML when
+	// empty.
+	config string
 }
 
 // newAgentEnv builds origin with main, UAT, QA and feature/PROJ-1, whose two
@@ -116,7 +149,11 @@ func newAgentEnv(t *testing.T, repo agentRepo) *agentEnv {
 	planGit(t, local, "config", "user.name", "ana")
 	planGit(t, local, "config", "user.email", "ana@example.com")
 	planGit(t, local, "config", "commit.gpgsign", "false")
-	write("deploydeck.yaml", agentConfigYAML)
+	cfg := repo.config
+	if cfg == "" {
+		cfg = agentConfigYAML
+	}
+	write("deploydeck.yaml", cfg)
 	write(".gitignore", ".deploydeck/\n")
 	write("c.cls", lines("top", "bottom"))
 	commit("base")
@@ -157,6 +194,7 @@ func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.Comma
 	e.mu.Lock()
 	e.calls = append(e.calls, req)
 	originURL, onValidate := e.originURL, e.onValidate
+	emptyPackage, destructive := e.emptyPackage, e.destructive
 	e.mu.Unlock()
 
 	ok := func(stdout string) (exec.CommandResult, error) {
@@ -188,12 +226,21 @@ func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.Comma
 				if a != "--output-dir" {
 					continue
 				}
-				pkg := filepath.Join(req.Args[i+1], "package")
-				if err := os.MkdirAll(pkg, 0o755); err != nil {
-					return fail(err.Error())
+				files := map[string]string{"package/package.xml": agentPackageXML}
+				if emptyPackage {
+					files["package/package.xml"] = agentEmptyPackageXML
 				}
-				if err := os.WriteFile(filepath.Join(pkg, "package.xml"), []byte(agentPackageXML), 0o644); err != nil {
-					return fail(err.Error())
+				if destructive {
+					files["destructiveChanges/destructiveChanges.xml"] = agentDestructiveXML
+				}
+				for name, content := range files {
+					path := filepath.Join(req.Args[i+1], name)
+					if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+						return fail(err.Error())
+					}
+					if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+						return fail(err.Error())
+					}
 				}
 			}
 			return ok("sgd done")
@@ -275,8 +322,8 @@ func (e *agentEnv) exec(ctx context.Context, args ...string) (stdout string, cod
 	root := newRootCmd(Deps{AgentDeps: e.compose})
 	root.SetOut(&out)
 	root.SetErr(io.Discard)
-	root.SetArgs(args)
-	err = root.ExecuteContext(ctx)
+	// The entry point main uses, so what it does to the arguments counts.
+	err = execute(ctx, root, args)
 	var ee exitError
 	if errors.As(err, &ee) {
 		// The exit status alone: nothing more goes to stderr.

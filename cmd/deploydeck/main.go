@@ -387,6 +387,19 @@ func exitCodeFor(err error) int {
 	return 1
 }
 
+// execute runs root with the command line args. With --json on it, a flag
+// cobra itself refuses is reported the --json way too: a program that asked
+// for JSON reads its failures on standard output. Cobra hands a flag error
+// over without the command line, so whether --json was asked for is read
+// from args here.
+func execute(ctx context.Context, root *cobra.Command, args []string) error {
+	root.SetArgs(args)
+	if wantsJSON(args) {
+		root.SetFlagErrorFunc(jsonFlagError)
+	}
+	return root.ExecuteContext(ctx)
+}
+
 func main() {
 	deps := Deps{
 		NewChecker: defaultChecker,
@@ -395,7 +408,7 @@ func main() {
 		AgentDeps:  defaultAgentDeps,
 	}
 
-	err := newRootCmd(deps).Execute()
+	err := execute(context.Background(), newRootCmd(deps), os.Args[1:])
 	code := exitCodeFor(err)
 	if code != 0 {
 		// exitError's own message was already written to stdout by

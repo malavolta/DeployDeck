@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -242,8 +243,9 @@ func Select(ctx context.Context, m app.Model, sel app.Selection) (app.Model, err
 // Start starts a fresh model and takes it past its prerequisites, to where
 // the TUI shows its menu (or offers a run in flight): the repository and its
 // runs have been read and nothing has been chosen. A blocking prerequisite is
-// the error. Uncommitted changes are accepted only as the unresolved files of
-// a cherry-pick in progress, which is how a run held on a conflict looks.
+// the error. Uncommitted changes are accepted only in the files of the commit
+// a cherry-pick in progress is applying, which is how a run held on a
+// conflict looks; any other changed file is named in the error.
 func Start(ctx context.Context, m app.Model) (app.Model, error) {
 	m, err := Run(ctx, m, m.Init())
 	if err != nil {
@@ -256,8 +258,16 @@ func Start(ctx context.Context, m app.Model) (app.Model, error) {
 	if m, err = Run(ctx, next, cmd); err != nil {
 		return m, err
 	}
-	if dirty != nil && !m.PickInProgress() {
+	if !m.PickInProgress() {
 		return m, dirty
+	}
+	stray, err := m.StrayChanges(ctx)
+	if err != nil {
+		return m, err
+	}
+	if len(stray) > 0 {
+		return m, fmt.Errorf("uncommitted changes outside the cherry-pick in progress: %s; commit, stash or discard them first",
+			strings.Join(stray, ", "))
 	}
 	return m, nil
 }

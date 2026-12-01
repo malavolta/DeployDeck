@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -151,9 +152,9 @@ const prereqWorkingTree = "working tree"
 // blocker is the error and leaves the model as it was, with one exception:
 // uncommitted changes alone are let through and returned as dirty, because a
 // run held on a conflict cannot be resumed otherwise. Only once the startup
-// has run can the caller tell that conflict (PickInProgress) from someone's
-// changes, and it must refuse the second. A model already past the check is
-// returned untouched.
+// has run can the caller tell that conflict (PickInProgress, StrayChanges)
+// from someone's changes, and it must refuse the second. A model already past
+// the check is returned untouched.
 func (m Model) PassPrereqs() (next Model, cmd tea.Cmd, dirty, err error) {
 	switch m.state {
 	case StateError:
@@ -181,6 +182,34 @@ func (m Model) PassPrereqs() (next Model, cmd tea.Cmd, dirty, err error) {
 // PickInProgress reports whether the startup found the repository in the
 // middle of a cherry-pick.
 func (m Model) PickInProgress() bool { return m.repoState.InProgress }
+
+// StrayChanges lists the tracked files with uncommitted changes, staged or
+// not, that the commit being cherry-picked does not touch. A conflict leaves
+// changes only in that commit's files; anything else is someone's work, which
+// the run would carry along. Nil when no cherry-pick is in progress.
+func (m Model) StrayChanges(ctx context.Context) ([]string, error) {
+	g, dir := m.deps.Git, m.deps.GitRoot
+	if g == nil || !m.repoState.InProgress {
+		return nil, nil
+	}
+	// The working tree and the index against HEAD.
+	changed, err := g.ChangedFiles(ctx, dir, "HEAD", "--")
+	if err != nil {
+		return nil, err
+	}
+	sha := m.repoState.CurrentSHA
+	picked, err := g.ChangedFiles(ctx, dir, sha+"^", sha)
+	if err != nil {
+		return nil, err
+	}
+	var stray []string
+	for _, f := range changed {
+		if !contains(picked, f) {
+			stray = append(stray, f)
+		}
+	}
+	return stray, nil
+}
 
 // validateTarget refuses a target the target screen could not confirm, naming
 // the ones it could.
@@ -570,7 +599,7 @@ func (m Model) outcomeError() string {
 	case StateValidationStart:
 		err = m.validateErr
 	case StateRunHistory:
-		err = m.resume.err
+		err = m.ResumeErr()
 	case StatePushPreparation:
 		if err = m.pushErr; err == nil {
 			err = m.prErr
