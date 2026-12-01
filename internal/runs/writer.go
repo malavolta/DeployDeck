@@ -109,6 +109,29 @@ type Record struct {
 	// run keeps advancing on its own. `omitempty`: a run.json written before
 	// it existed loads as a manual run. No SchemaVersion bump.
 	Auto bool `json:"auto,omitempty"`
+
+	// The fields below let a run be rebuilt on the screen where it stopped,
+	// from another process. All `omitempty`: a run.json written before them
+	// loads unchanged and is resumable only as it was. No SchemaVersion bump.
+	//
+	// HoldPoint names the screen the run waits on (the vocabulary of
+	// app.Outcome.Screen); empty while the run moves and once it ended.
+	HoldPoint string `json:"holdPoint,omitempty"`
+	// SourceBranch is the branch the commits were selected from.
+	SourceBranch string `json:"sourceBranch,omitempty"`
+	// CommitSubjects are the subjects of Commits, index by index.
+	CommitSubjects []string `json:"commitSubjects,omitempty"`
+	// Reused: the promotion branch already existed and was appended to.
+	Reused bool `json:"reused,omitempty"`
+	// Pushed: this run pushed the promotion branch.
+	Pushed bool `json:"pushed,omitempty"`
+	// EmptyOverride: the user accepted validating an empty package.
+	EmptyOverride bool `json:"emptyOverride,omitempty"`
+	// PackageXMLPath and DestructiveChangesPath are the generated delta.
+	PackageXMLPath         string `json:"packageXmlPath,omitempty"`
+	DestructiveChangesPath string `json:"destructiveChangesPath,omitempty"`
+	// OriginalBranch is the branch checked out when the run started.
+	OriginalBranch string `json:"originalBranch,omitempty"`
 }
 
 // Writer persists run records under baseDir/.deploydeck/runs/. baseDir is
@@ -211,6 +234,29 @@ func (w *Writer) Save(rec Record) error {
 	}
 	rec.SchemaVersion = SchemaVersion1
 	return writeJSON(filepath.Join(dir, "run.json"), rec)
+}
+
+// Discard deletes the record of a run that stopped before it validated
+// anything and was then abandoned (a cancelled branch collision), so it does
+// not stay in the history as a run that never was. A run with a job id is
+// refused: its record is the only trace of a Salesforce validation. runID is
+// a single directory name under the runs root, never a path.
+func (w *Writer) Discard(runID string) error {
+	if runID == "" || runID == "." || runID == ".." || filepath.Base(runID) != runID {
+		return fmt.Errorf("runs: %q is not a run id", runID)
+	}
+	dir := w.runDir(runID)
+	rec, err := w.readRecord(dir)
+	if err != nil {
+		return err
+	}
+	if rec.JobID != "" {
+		return fmt.Errorf("runs: run %s has a validation job and cannot be discarded", runID)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("runs: removing run dir %s: %w", dir, err)
+	}
+	return nil
 }
 
 // reportFilePattern matches this package's own report-<NNN>.json naming

@@ -1422,7 +1422,17 @@ func (m Model) viewRunHistory() string {
 			packageLine = rec.ManifestPath
 		}
 		tail.WriteString(fmt.Sprintf("  Package: %s\n", packageLine))
+		if isHeldResumable(rec) && !isResumable(rec, m.repoState) {
+			// What Enter rebuilds: the screen the run waits on.
+			tail.WriteString(fmt.Sprintf("  En pausa: %s\n", holdLabel(rec)))
+		}
 		tail.WriteString(m.motivoLine(rec.RunID))
+	}
+	if m.resume.pending != "" {
+		tail.WriteString("\n  Reanudando " + m.resume.pending + "...\n")
+	}
+	if m.resume.err != nil {
+		tail.WriteString("\n" + wrapLine("  "+mark("XX")+" "+m.resume.err.Error(), m.width) + "\n")
 	}
 
 	tail.WriteString(m.noticeLine())

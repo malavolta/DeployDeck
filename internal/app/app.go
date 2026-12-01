@@ -369,6 +369,10 @@ type Model struct {
 	err   error
 	// pilot is the automatic flow of this run (autopilot.go).
 	pilot pilot
+	// held is what the run's record says about where it waits, and resume a
+	// resume from the run history on its way there (resume_hold.go).
+	held   holdSnapshot
+	resume resumeState
 	// notice is a transient, non-terminal message (e.g. an empty-selection
 	// or unmapped-sandbox block) shown on the current screen.
 	notice string

@@ -403,16 +403,19 @@ func (m Model) keyBranchCollision(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Retry):
 		m.notice = ""
-		return m, m.reuseBranchCmd()
+		// Deciding here is what continues a resumed automatic run.
+		return m.engagePilot(), m.reuseBranchCmd()
 	case key.Matches(msg, keys.Delete):
 		m.notice = ""
+		m = m.engagePilot()
 		m.state = StateBranchCreation
 		m, spin := m.startSpinner()
 		return m, tea.Batch(m.deleteAndRecreateBranchCmd(), spin)
 	case key.Matches(msg, keys.CancelEsc):
 		m.notice = ""
 		m.state = StatePlanPreview
-		return m, nil
+		// A cancelled collision never became a run.
+		return m.discardCollision(), nil
 	case key.Matches(msg, keys.Quit):
 		return m, m.quitCmd()
 	}
@@ -1352,11 +1355,14 @@ func (m Model) keyValidationPolling(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // (mockup docs/MOCKUPS_TUI.md "Historial De Runs", footer line 386): `↑/↓`
 // (and k/j) move the selection, `d` opens the full-screen run detail, `Enter`
 // resumes the selected run when it is resumable (routing into
-// StateCherryPickConflict or StateValidationPolling) and is a no-op on a
+// StateCherryPickConflict or StateValidationPolling, or rebuilding the screen
+// a held run waits on) and is a no-op on a
 // terminal run (the detail stays shown), and `q`/`esc` declines the resume
 // offer, proceeding to the normal ticket-input flow (run-resume spec: "User
 // declines the resume offer").
 func (m Model) keyRunHistory(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// Like a notice, a refused resume is shown until the next key.
+	m.resume.err = nil
 	switch {
 	case key.Matches(msg, keys.Up):
 		if m.runsCursor > 0 {

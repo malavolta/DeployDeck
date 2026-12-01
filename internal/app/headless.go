@@ -310,6 +310,9 @@ func (m Model) Waiting() bool {
 		return m.validateErr != nil
 	case StateQueueReview:
 		return !m.queueLoading
+	case StateRunHistory:
+		// The checks of a resume decide what the history shows next.
+		return m.resume.pending == ""
 	case StatePushPreparation:
 		switch m.pushPhase {
 		case pushPushing, pushPRCreating:
@@ -477,6 +480,11 @@ func (m Model) outcomeStatus() string {
 		return StatusCanceled
 	case StateAborted:
 		return StatusAborted
+	case StateRunHistory:
+		if m.resume.err != nil {
+			// The run could not be rebuilt: nothing is held on a screen.
+			return StatusError
+		}
 	case StatePushPreparation:
 		switch {
 		case m.prURL != "":
@@ -503,6 +511,8 @@ func (m Model) outcomeError() string {
 		err = m.queueErr
 	case StateValidationStart:
 		err = m.validateErr
+	case StateRunHistory:
+		err = m.resume.err
 	case StatePushPreparation:
 		if err = m.pushErr; err == nil {
 			err = m.prErr

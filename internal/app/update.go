@@ -35,9 +35,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return next, cmd
 	}
+	// A resume that goes through the delta finishes its rebuild first.
+	nm, cmd = nm.continueResume(msg, cmd)
 	// The automatic pilot confirms whatever checkpoint the message left the
 	// flow waiting on; a no-op unless the run was launched in automatic mode.
 	nm, cmd = nm.settle(m, msg, cmd)
+	// Where the run came to rest is what another process resumes from.
+	nm = nm.persistHold()
 	if was || !nm.spinnerActive() || nm.spinning {
 		return nm, cmd
 	}
@@ -69,6 +73,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.onAISuggestDone(msg)
 	case resumeDetectMsg:
 		return m.onResumeDetect(msg)
+	case resumeReadyMsg:
+		return m.onResumeReady(msg)
 	case runHistoryLoadedMsg:
 		return m.onRunHistoryLoaded(msg)
 	case runReportMsg:
@@ -435,6 +441,8 @@ func (m Model) reconcileStaleRuns(records []runs.Record, state git.RepoState) []
 			continue
 		}
 		out[i].Phase = "aborted"
+		// Whatever screen it had rested on before is no longer where it is.
+		out[i].HoldPoint = ""
 		out[i].UpdatedAt = m.now()
 		if m.deps.Runs != nil {
 			_ = m.deps.Runs.Save(out[i])
@@ -452,6 +460,10 @@ func (m Model) reconcileStaleRuns(records []runs.Record, state git.RepoState) []
 // non-terminal jobId run re-attaches StateValidationPolling exactly as
 // onValidateDone does (jobID/runID/pollCtx re-armed, first reportCmd fired). A
 // run that is neither (already terminal) is a no-op — the caller stays put.
+//
+// A run held on any other screen is rebuilt there by resumeHeld, after those
+// two: a live cherry-pick or a validation in flight says more about where the
+// run is than the last screen it rested on.
 func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 	switch {
 	case m.repoState.InProgress && isCherryPickPhase(rec.Phase) && containsSHA(rec.Commits, m.repoState.CurrentSHA):
@@ -500,19 +512,27 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 		if rec.Mode != "validate" {
 			m.plan.PromotionBranch = git.RenderBranchName(m.deps.Config.BranchFormat, rec.Ticket, rec.Target)
 		}
-		m.validateErr = nil
-		m.pollStart, m.lastReportAt = m.now(), time.Time{}
-		m.pollDeadline = m.now().Add(time.Duration(m.pollTimeoutSeconds()) * time.Second)
-		m.state = StateValidationPolling
-		// Arm the cancelable polling session exactly like onValidateDone: reportCmd
-		// derives its per-call timeout from pollCtx, and any polling exit cancels
-		// it. Fire only the FIRST report; onReportDone schedules the rest.
-		m.pollCtx, m.pollCancel = context.WithCancel(context.Background())
-		m.pollInFlight = true
+		m = m.armPolling()
 		return m, m.reportCmd()
+	case isHeldResumable(rec):
+		return m.resumeHeld(rec)
 	default:
 		return m, nil
 	}
+}
+
+// armPolling enters StateValidationPolling for m.jobID with one report in
+// flight, exactly like onValidateDone: reportCmd derives its per-call timeout
+// from pollCtx, and any polling exit cancels it. The caller fires only the
+// FIRST report; onReportDone schedules the rest.
+func (m Model) armPolling() Model {
+	m.validateErr = nil
+	m.pollStart, m.lastReportAt = m.now(), time.Time{}
+	m.pollDeadline = m.now().Add(time.Duration(m.pollTimeoutSeconds()) * time.Second)
+	m.state = StateValidationPolling
+	m.pollCtx, m.pollCancel = context.WithCancel(context.Background())
+	m.pollInFlight = true
+	return m
 }
 
 // isCherryPickPhase reports whether phase is one of the mid-Git phases a
@@ -655,12 +675,16 @@ func (m Model) onBranchCreated(msg branchCreatedMsg) (tea.Model, tea.Cmd) {
 			// state on this collision").
 			m.notice = ""
 			m.state = StateBranchCollision
-			return m, nil
+			return m.recordCollision(), nil
 		}
 		m.err = msg.err
 		m.state = StateError
 		return m, nil
 	}
+	// A run that stopped on a collision and recreated its branch keeps the
+	// record the collision gave it.
+	collided := m.holdsCollision()
+	m.held = holdSnapshot{}
 	m.plan = git.RegisterPromotionBranch(m.plan, m.branchName)
 	m.state = StateCherryPicking
 
@@ -670,23 +694,11 @@ func (m Model) onBranchCreated(msg branchCreatedMsg) (tea.Model, tea.Cmd) {
 	// "Resume needs Ticket + PickTotal persisted DURING cherry-pick, before
 	// any jobId exists"). Best-effort: a nil Runs writer or a write hiccup
 	// must never block the flow, mirroring every other Runs call site.
-	m.runID = m.plan.Ticket + "-to-" + m.plan.TargetBranch + "-" + m.now().Format("20060102150405")
+	if !collided {
+		m.runID = m.plan.Ticket + "-to-" + m.plan.TargetBranch + "-" + m.now().Format("20060102150405")
+	}
 	if m.deps.Runs != nil {
-		now := m.now()
-		_ = m.deps.Runs.Save(runs.Record{
-			RunID:       m.runID,
-			Ticket:      m.plan.Ticket,
-			Target:      m.plan.TargetBranch,
-			Alias:       m.plan.SandboxAlias,
-			Commits:     commitSHAs(m.plan.SelectedCommits),
-			PickTotal:   len(m.plan.SelectedCommits),
-			Phase:       "cherry-pick",
-			CreatedAt:   now,
-			UpdatedAt:   now,
-			SourceRunID: m.sourceRunID,
-			TestLevel:   m.plan.TestLevel,
-			Auto:        m.pilot.auto,
-		})
+		_ = m.deps.Runs.Save(m.newRunRecord(m.runID, "cherry-pick"))
 	}
 
 	m, spin := m.startSpinner()
@@ -744,36 +756,46 @@ func (m Model) onReuseReady(msg reuseReadyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	now := m.now()
-	if rec, ok := runs.FindRunForBranch(m.runs, m.deps.Config.BranchFormat, m.branchName); ok {
+	// The record the collision gave this run is not an earlier run of the
+	// branch: it is this one, waiting to know which record it continues.
+	collided := m.holdsCollision()
+	earlier := m.runs
+	if collided {
+		earlier = withoutRun(m.runs, m.runID)
+	}
+	if rec, ok := runs.FindRunForBranch(earlier, m.deps.Config.BranchFormat, m.branchName); ok {
+		rec.CommitSubjects = appendSubjects(rec, msg.remaining)
 		rec.Commits = append(rec.Commits, commitSHAs(msg.remaining)...)
 		rec.PickTotal = len(rec.Commits)
 		rec.Phase = "cherry-pick"
 		rec.UpdatedAt = now
 		// This launch decides how the reused run continues if it is resumed.
 		rec.Auto = m.pilot.auto
+		rec.HoldPoint = ""
+		rec.Reused = true
+		rec.SourceBranch = m.source.Name
+		if m.originalBranch != "" {
+			rec.OriginalBranch = m.originalBranch
+		}
+		if collided {
+			// The earlier run takes this one over.
+			m = m.discardCollision()
+		}
 		m.runID = rec.RunID
 		if m.deps.Runs != nil {
 			_ = m.deps.Runs.Save(rec)
 		}
 	} else {
-		m.runID = m.plan.Ticket + "-to-" + m.plan.TargetBranch + "-" + now.Format("20060102150405")
+		if !collided {
+			m.runID = m.plan.Ticket + "-to-" + m.plan.TargetBranch + "-" + now.Format("20060102150405")
+		}
 		if m.deps.Runs != nil {
-			_ = m.deps.Runs.Save(runs.Record{
-				RunID:       m.runID,
-				Ticket:      m.plan.Ticket,
-				Target:      m.plan.TargetBranch,
-				Alias:       m.plan.SandboxAlias,
-				Commits:     commitSHAs(m.plan.SelectedCommits),
-				PickTotal:   len(m.plan.SelectedCommits),
-				Phase:       "cherry-pick",
-				CreatedAt:   now,
-				UpdatedAt:   now,
-				SourceRunID: m.sourceRunID,
-				TestLevel:   m.plan.TestLevel,
-				Auto:        m.pilot.auto,
-			})
+			fresh := m.newRunRecord(m.runID, "cherry-pick")
+			fresh.Reused = true
+			_ = m.deps.Runs.Save(fresh)
 		}
 	}
+	m.held = holdSnapshot{}
 
 	m.state = StateCherryPicking
 	m, spin := m.startSpinner()
@@ -1038,10 +1060,17 @@ func (m Model) onQueueDone(msg queueDoneMsg) (tea.Model, tea.Cmd) {
 	}
 	m.queueLoading = false
 	m.identity = msg.identity
+	resuming := m.resume.toQueue
+	m.resume.toQueue = false
 	if msg.err != nil {
 		if errors.Is(msg.err, salesforce.ErrQueuePermission) {
 			m.queue = nil
 			m.queueErr = nil
+			if resuming {
+				// A resume validates nothing before a key: enter starts it.
+				m.notice = "sin permiso de Tooling API para ver la cola de deploys; Enter inicia la validación"
+				return m, nil
+			}
 			m.notice = "sin permiso de Tooling API para ver la cola de deploys; se continúa sin ella"
 			m.validateErr = nil
 			m.state = StateValidationStart
