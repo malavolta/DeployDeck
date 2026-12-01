@@ -28,6 +28,8 @@ flowchart LR
 ```mermaid
 flowchart TD
     Main[cmd/deploydeck/main.go] --> App[internal/app]
+    Main --> Headless[internal/headless]
+    Headless --> App
     App --> GitSvc[internal/git]
     App --> SFSvc[internal/salesforce]
     App --> GHSvc[internal/github]
@@ -50,6 +52,8 @@ flowchart TD
 - Inicializa Cobra si se usa CLI hibrida.
 - Carga configuracion inicial.
 - Arranca Bubble Tea.
+- Define los comandos para agentes (`plan`, `promote`, `resume`, `delta`, `validate`, `runs list`, `runs show`): convierten flags en elecciones del modelo, lo conducen con `internal/headless`, imprimen el resultado (`--json`) y fijan el codigo de salida (HU-025).
+- Compone para esos comandos las mismas dependencias que para la TUI (`composeAppDeps`).
 
 ### `internal/app`
 
@@ -57,6 +61,17 @@ flowchart TD
 - Define pantallas, transiciones y comandos Bubble Tea.
 - No ejecuta comandos externos directamente.
 - Coordina servicios de dominio.
+- Expone lo que un programa necesita para ocupar el lugar del teclado (`headless.go`, `headless_actions.go`, `headless_standalone.go`): `Waiting` dice si el modelo espera una tecla; `ApplySelection`, `ConfirmPlan`, `ApplyAction`, `ApplyDelta` y `ApplyValidation` pulsan la tecla que la pantalla ofrece; `Outcome` describe la pantalla en la que quedo.
+- Guarda en el run donde se detiene el flujo y lo reconstruye en esa pantalla desde otro proceso (`resume_hold.go`).
+
+### `internal/headless`
+
+- Es el bucle de programa de Bubble Tea sin terminal: ejecuta los comandos que el modelo devuelve (lotes en paralelo, secuencias en orden), le entrega sus mensajes por `Update` y devuelve el modelo cuando este espera una tecla y no queda ningun resultado pendiente.
+- No lee la entrada estandar, no pinta y trata un comando de salida como fin de la ejecucion, nunca del proceso.
+- No deja vivos los ticks que se rearman solos (spinner, relectura del cherry-pick) sobre un modelo que espera.
+- Solo depende de `internal/app` y de Bubble Tea. No contiene logica de promocion.
+
+Regla: los comandos para agentes ejecutan el mismo `Model` que la TUI y llegan a cada estado por el mismo handler que la tecla correspondiente. No existe un segundo camino de promocion, delta ni validacion fuera de `internal/app`; un comando no puede hacer nada que la TUI no pueda. El quick deploy y las confirmaciones tecleadas no tienen accion.
 
 ### `internal/exec`
 
@@ -118,6 +133,7 @@ flowchart TD
 - Guarda logs y JSON raw.
 - Lista historial.
 - Permite reanudar por `jobId`.
+- Guarda el punto de parada del run (`holdPoint`) y lo que no se puede recalcular (`branchHead`, `originalBranch`, rutas del delta, entre otros), para reanudarlo desde otro proceso.
 
 ## Flujo Principal
 
@@ -445,7 +461,8 @@ DeployDeck **no mergea PRs**: solo prepara el push y los datos del PR. El merge 
 - Para promociones entre ambientes, la fuente por defecto es el ambiente anterior (lo validado en sandbox), no la rama feature.
 - Orden de cherry-pick topologico, nunca cronologico.
 - Bloquear seleccion de merge commits en MVP.
-- Lock file por repo (`.deploydeck/lock`) para evitar instancias concurrentes.
+- Lock file por repo (`.deploydeck/lock`) para evitar instancias concurrentes. Los comandos para agentes lo toman mientras se ejecutan y lo liberan al salir.
+- Los comandos para agentes no extraen un motor sin UI: ejecutan el modelo de la TUI sin terminal (`internal/headless`). Un run detenido se reanuda volviendo a ejecutar los pasos que no deciden nada, en vez de serializar la pantalla.
 - Resolucion de conflictos: la TUI espera con deteccion activa (relee el estado del repo periodicamente) y el usuario resuelve con su herramienta preferida; los atajos $EDITOR/mergetool son opcionales. La fuente de verdad del estado es siempre el repo (`CHERRY_PICK_HEAD`, `.git/sequencer`, index), nunca la maquina de estados interna: cualquier accion externa del usuario se reconcilia al refrescar.
 - Sugerir `git rerere` para reaplicar resoluciones al re-promocionar el mismo ticket entre ambientes.
 - Usar `--json` en todos los comandos Salesforce que lo soporten.

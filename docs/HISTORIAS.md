@@ -1434,6 +1434,74 @@ automation:
 - Variantes: cada motivo de parada, `stops` con `queue` y con `push`, tecla de volver, tecla de editar, bloqueo eliminado en la misma pantalla, `prTitle: ai` con exito y con fallo, `gh` sin autenticar, reanudacion con destino ahora manual, re-promocion y modos standalone, validacion de una corrida anterior en la misma sesion.
 - En CI: si.
 
+## HU-025 - CLI Para Agentes De IA
+
+Prioridad: Alta  
+Tipo: Producto  
+Fase: Productizacion
+
+### Historia
+
+Como persona que delega promociones en un agente de IA, quiero comandos que ejecuten el mismo flujo que la TUI sin terminal, que nunca pregunten, que se detengan donde la TUI esperaria a una persona y que devuelvan un resultado estructurado con un codigo de salida, para que el agente pueda llevar un ticket hasta la PR, resolver un conflicto en el repositorio y retomar el run, sin poder desplegar ni saltarse una confirmacion.
+
+### Tareas
+
+- Comandos, todos con `--json`:
+
+| Comando | Hace | Efectos |
+| --- | --- | --- |
+| `deploydeck plan --ticket T --target B [--source S] [--commits a,b]` | arma el plan: commits, rama, org, avisos | ninguno |
+| `deploydeck promote --ticket T --target B [--source S] [--commits a,b] --yes` | ejecuta la promocion hasta la PR | rama, validacion CheckOnly, push, PR |
+| `deploydeck resume --run ID [--action continue\|abort\|reuse\|recreate\|override] [--confirm-recreate]` | retoma un run detenido | segun la accion |
+| `deploydeck delta --base B` | genera el delta package | ficheros locales |
+| `deploydeck validate --manifest P --target B` | valida un package suelto | validacion CheckOnly |
+| `deploydeck runs list` / `deploydeck runs show ID` | runs y su detalle | ninguno |
+
+- `--json` en `deploydeck doctor` y en `deploydeck release status`, sin cambiar su salida de texto ni su codigo de salida.
+- Paquete `internal/headless`: ejecuta el `Model` de `internal/app` sin terminal. Ejecuta los comandos que el modelo devuelve, le entrega sus mensajes y se detiene cuando el modelo espera una tecla. No lee la entrada estandar, no pinta y nunca termina el proceso por un comando de salida. Ninguna logica de promocion se duplica fuera de `internal/app`.
+- Las elecciones previas al plan entran como datos (ticket, rama origen opcional, commits opcionales, destino) y recorren las mismas pantallas y handlers que las teclas. Sin `--commits` se toman los commits preseleccionados. Una eleccion imposible es un error que nombra lo que falta: varias ramas origen sin `--source`, destino desconocido, commit desconocido, ambiguo, merge o ya aplicado.
+- Resultado: una funcion pura convierte el modelo en `status` (`planned`, `delivered`, `delivered_without_pr`, `held`, `validation_failed`, `canceled`, `aborted`, `error`), `ticket`, `target`, `org`, `promotionBranch`, `commits`, `warnings`, `steps` (la linea de tiempo de HU-024), `screen`, `holdReason`, `allowedActions`, `conflictedFiles`, `runId`, `jobId`, `prUrl`, `compareUrl`, `reportPath`, `branch` y `error`; los modos sueltos anaden `mode`, `packageXmlPath`, `destructiveChangesPath`, `package` y `validation`. Los nombres JSON son estables.
+- Codigos de salida: 0 `planned` y `delivered`; 2 `held`; 3 `validation_failed`, `canceled` y `aborted`; 4 `delivered_without_pr`; 1 `error`.
+- `promote` sin `--yes` es `plan`. Con `--yes` confirma el plan y el piloto de HU-024 avanza hasta la PR o hasta la primera parada. Antes de cualquier efecto rechaza un destino cuyo modo es manual, una promocion del mismo ticket y destino con un run en vuelo y un repositorio con un cherry-pick en curso.
+- `resume` reconstruye el run en la pantalla donde se detuvo, aplica la accion con la tecla de esa pantalla y sigue hasta la siguiente espera. Acciones por pantalla: colision de rama `reuse`, `recreate`, `abort`; conflicto `continue`, `abort`; verificacion, cola, validacion exitosa, push y PR `continue`; package `continue`, o `override` si esta vacio; delta fallido, validacion que no arranco, validacion fallida o cancelada, ninguna. Sin `--action` imprime el resultado y las acciones permitidas.
+- Reanudacion desde cualquier parada (amplia HU-013): `run.json` gana los campos opcionales `holdPoint`, `sourceBranch`, `commitSubjects`, `reused`, `pushed`, `emptyOverride`, `packageXmlPath`, `destructiveChangesPath`, `originalBranch` y `branchHead`. El run se reconstruye volviendo a ejecutar los pasos que no deciden nada (verificacion, delta, consulta de cola, lectura del reporte, datos de la PR). Una colision de rama crea un registro para poder retomarla; cancelarla lo borra. El historial de la TUI marca estos runs con `En pausa: <donde>` y `enter` los retoma. La oferta de reanudacion al arrancar no cambia.
+- Una reanudacion no produce ningun efecto externo hasta que se pulsa una tecla: ni push, ni PR, ni comentario de validacion, ni validacion. El piloto de un run retomado vuelve en pausa.
+- Una reanudacion se rechaza, sin tocar el registro, si la rama de promocion ya no existe, si ya no apunta al commit en el que el run la dejo (`branchHead`), si hay cambios sin confirmar y hace falta cambiar de rama, o si no se puede leer el reporte del job.
+- Conflictos: `promote` sale con codigo 2 y `conflictedFiles`; el agente edita los ficheros en el repositorio, hace `git add` y ejecuta `resume --action continue`, que se rechaza mientras queden ficheros sin resolver o con marcas de conflicto, con la misma regla que habilita la tecla de la TUI. Durante un cherry-pick en curso solo se aceptan cambios en los ficheros del commit que se esta aplicando.
+- Seguridad: no hay comando ni accion de quick deploy; las confirmaciones tecleadas (`DESPLEGAR`, `CANCELAR`, `BORRAR`) no se exponen; `recreate` exige ademas `--confirm-recreate`; un comando a la vez por repositorio con el lock `.deploydeck/lock`, liberado en toda salida, incluidos errores e interrupciones.
+- Arbol de trabajo: un comando sin terminal no ejecuta la salida de la TUI. Mientras un run esta detenido el repositorio se queda en la rama de promocion; cuando termina, vuelve a la rama en la que estaba al empezar. El resultado informa la rama (`branch`).
+- `delta` y `validate` ejecutan los modos sueltos de HU-018; `runs list` y `runs show` leen `.deploydeck/runs` sin modificarlo.
+- Guia para agentes en `docs/AGENTES.md`, seccion en el README y nota en `docs/ARQUITECTURA.md`.
+- Fuera de alcance: quick deploy, cancelar una validacion, borrar la rama de un run, limpieza de ramas y re-promocion (HU-016) siguen solo en la TUI. No hay accion de reintento ni lock con espera.
+
+### Criterios De Aceptacion
+
+- Dado un repositorio con un ticket y un destino configurado, cuando se ejecuta `plan --json`, entonces el resultado tiene `status: "planned"`, los commits, la rama y la org, el codigo de salida es 0 y no existe ninguna rama, run ni push nuevos.
+- Dado `promote` sin `--yes`, entonces el resultado es el de `plan` y no cambia nada.
+- Dado un destino automatico y una promocion limpia con `gh` autenticado, cuando se ejecuta `promote --yes`, entonces termina con `delivered`, `prUrl` y codigo 0, tras un unico push y una unica PR.
+- Dado `gh` sin autenticar, entonces termina con `delivered_without_pr` y codigo 4.
+- Dado un destino cuyo modo es manual, cuando se ejecuta `promote --yes`, entonces falla con `target "<B>" is manual (automation.mode); promote it from the TUI or set it to auto` y no crea nada.
+- Dado un cherry-pick con conflicto, entonces `promote --yes` sale con codigo 2, `screen: "cherry_pick_conflict"`, `allowedActions: ["continue", "abort"]` y los ficheros en `conflictedFiles`; `resume --action continue` con ficheros sin resolver falla sin cambiar nada; tras resolverlos y hacer `git add`, continua.
+- Dado un conflicto y un fichero ajeno modificado, cuando se ejecuta `resume`, entonces falla con `uncommitted changes outside the cherry-pick in progress: <ficheros>; commit, stash or discard them first`.
+- Dada una rama de promocion existente, entonces `promote --yes` sale con codigo 2 en `branch_collision` con `reuse`, `recreate` y `abort`; `recreate` sin `--confirm-recreate` falla sin tocar la rama; `abort` termina con `aborted`, codigo 3, y deja la rama y su PR intactas.
+- Dada una accion que la pantalla no ofrece, entonces `resume` falla con `action "<A>" is not allowed on the <screen> screen; allowed actions: <lista>` y el run no cambia.
+- Dado un package vacio, cuando se aplica `override`, entonces solo se acepta el package: la cola se consulta y una parada `queue` configurada sigue deteniendo el run.
+- Dado un run detenido en cualquier parada, cuando se ejecuta `resume` sin `--action`, entonces se imprime el mismo `screen` con sus acciones, el codigo es 2 y no hubo push, PR, comentario ni validacion.
+- Dado un run detenido cuya rama fue recreada o ampliada por otro run, cuando se retoma, entonces se rechaza con `run <id> no longer matches branch <b>: the branch changed after this run stopped; start a new promotion` y no se pushea nada.
+- Dado un `run.json` anterior a esta historia, entonces carga igual y solo es reanudable como antes.
+- Dado un comando en ejecucion, cuando se lanza otro en el mismo repositorio, entonces el segundo falla nombrando al proceso que tiene el lock; tras un error o una interrupcion el lock queda liberado.
+- Dado cualquier estado y cualquier accion, entonces no se ejecuta ningun quick deploy ni se alcanza una confirmacion tecleada.
+- Dado `--json`, entonces la salida estandar contiene un unico documento JSON, tambien en los errores y en los errores de flags.
+- Dado `doctor` o `release status` sin `--json`, entonces su salida y su codigo son identicos a los anteriores a esta historia.
+
+### Test E2E
+
+- Harness: repositorio git temporal con remoto bare local, binario conducido por sus comandos (`plan`, `promote`, `resume`, `delta`, `validate`, `runs`) con `sf` y `gh` falsos; modelo conducido por `internal/headless` con mensajes y comandos falsos.
+- Seed: `feature/PROJ-1` con dos commits, destinos `UAT` y `QA`, `automation.mode: auto`; variantes con conflicto, con la rama de promocion ya creada y con `automation.stops`.
+- Asserta: `status`, `screen`, `allowedActions` y codigo de salida por caso; JSON como unica salida; numero de pushes y de PRs; rama en la que queda el repositorio; contenido de `run.json` (`holdPoint`, `branchHead`, `originalBranch`); lock liberado.
+- Variantes: sin `--yes`, destino manual, run en vuelo, sin `gh`, validacion fallida, conflicto con y sin resolver, cambios ajenos durante un conflicto, colision con cada accion, `recreate` con y sin su flag, promocion parcial, package vacio con parada de cola, cada parada de `automation.stops` retomada una a una, rama recreada o ampliada por otro run, registro sin `branchHead`, colision cuya rama desaparecio, cancelacion por contexto, lock tomado por otro proceso, errores de flags con `--json`, modos sueltos, `runs list` y `runs show`, `doctor --json` y `release status --json`.
+- En CI: si (los tests que usan un `git` real se saltan con `-short`).
+
 ## Orden De Implementacion Recomendado
 
 1. HU-001 - Validar prerequisitos locales.
@@ -1458,6 +1526,7 @@ automation:
 17d. HU-022 - Autenticacion con Jira.
 17e. HU-023 - Estado de Jira en el tablero de release.
 17f. HU-024 - Promocion automatica hasta la PR.
+17g. HU-025 - CLI para agentes de IA.
 18. HU-018 - Modos standalone (futuro).
 19. HU-015 - Quick deploy opcional (futuro).
 
@@ -1489,6 +1558,7 @@ Tallas: S = 1-2 dias, M = 3-5 dias, L = 1-2 semanas (una persona, sin pulir UI m
 | HU-022 | Autenticacion con Jira | Productizacion | M |
 | HU-023 | Estado de Jira en el tablero de release | Productizacion | M |
 | HU-024 | Promocion automatica hasta la PR | Productizacion | M |
+| HU-025 | CLI para agentes de IA | Productizacion | L |
 | HU-018 | Modos standalone | Futuro | M |
 | HU-015 | Quick deploy | Futuro | S |
 
@@ -1544,3 +1614,4 @@ Regla del proyecto: cada HU nace con su test (ver la subseccion `Test E2E` de ca
 | HU-022 | fs + jira-fake | login, logout y status de Jira; chequeo no bloqueante en doctor | si |
 | HU-023 | temp + jira-fake | estado de Jira, avisos y proxima release en el tablero; Jira nunca lo hace fallar | si |
 | HU-024 | gh-fake | piloto automatico: paradas, push y PR sin teclas, linea de tiempo | si |
+| HU-025 | temp + sf-fake + gh-fake | comandos para agentes: plan, promote, resume por parada, codigos de salida, lock | si |

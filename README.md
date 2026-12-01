@@ -304,6 +304,57 @@ delta and validation modes are step-by-step too.
 To go back to confirming every step, set `automation.mode: manual`, for
 everything or for some targets under `automation.environments`.
 
+### Agent commands
+
+For AI agents and scripts, DeployDeck runs the same promotion flow without a
+terminal. What the screens ask for is a flag, a command never prompts, and it
+ends with a result (JSON with `--json`) and an exit status. Where the TUI
+would wait for a person the command exits `held` with the reason and the
+allowed actions, and `resume` takes one decision.
+
+| Command | Does | Effects |
+|---|---|---|
+| `deploydeck plan --ticket T --target B [--source S] [--commits a,b]` | builds the plan: commits, branch, org, warnings | none |
+| `deploydeck promote --ticket T --target B [--source S] [--commits a,b] --yes` | runs the promotion up to the PR | branch, CheckOnly validation, push, PR |
+| `deploydeck resume --run ID [--action continue\|abort\|reuse\|recreate\|override]` | resumes a held run with a decision | per action |
+| `deploydeck delta --base B` | generates the delta package of `HEAD` against `origin/B` | local files |
+| `deploydeck validate --manifest P --target B` | validates a `package.xml` against the sandbox of `B` | CheckOnly validation |
+| `deploydeck runs list` / `deploydeck runs show ID` | runs and their detail | none |
+
+`deploydeck doctor` and `deploydeck release status` take `--json` too.
+
+```sh
+git fetch
+deploydeck plan    --ticket PROJ-1 --target UAT --json
+deploydeck promote --ticket PROJ-1 --target UAT --yes --json   # exit 2: held
+deploydeck resume  --run PROJ-1-to-UAT-20261201205339 --action continue --json
+```
+
+| `status` | Exit | Meaning |
+|---|---|---|
+| `planned`, `delivered` | 0 | the plan was built; the PR exists |
+| `held` | 2 | the run waits: read `holdReason` and `allowedActions` |
+| `validation_failed`, `canceled`, `aborted` | 3 | the run ended without a delivery |
+| `delivered_without_pr` | 4 | the branch is pushed; `gh` is not authenticated, so there is no PR |
+| `error` | 1 | the command failed; `error` says why |
+
+- **`--yes` is the plan confirmation**, and with it the consent for the push
+  and the PR. Without it `promote` only prints the plan.
+- **No deploy.** Quick deploy and the typed confirmations (`DESPLEGAR`,
+  `CANCELAR`, `BORRAR`) have no command and no action.
+- **`promote` refuses a target whose `automation.mode` is `manual`.**
+- **`recreate`** deletes the existing promotion branch and closes its PR: it
+  also needs `--confirm-recreate`.
+- **Conflicts are resolved in the repository**: edit the files in
+  `conflictedFiles`, `git add` them, then `resume --action continue`.
+- **One command at a time per repository** (`.deploydeck/lock`). While a run is
+  held the repository stays on its promotion branch.
+- Hold reasons, step labels and warnings are the TUI's texts, in Spanish.
+
+The full guide — the loop, one example per hold, every JSON field — is
+[`docs/AGENTES.md`](docs/AGENTES.md) (in Spanish). The TUI's run history
+resumes the same held runs with `enter`.
+
 ### Deploying to a test environment
 
 Governance is opt-in per environment: a target with no `gates` entry (or
