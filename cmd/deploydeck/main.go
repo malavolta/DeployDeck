@@ -55,6 +55,11 @@ type Deps struct {
 	// every jira command fail, and `release status` report Jira as
 	// unavailable, instead of reaching for the real credential store.
 	Jira func() jiraDeps
+	// AgentDeps composes the app.Deps the non-interactive commands (`plan`)
+	// run the promotion flow with, rooted at dir, and a cleanup to call when
+	// the command ends. main() wires defaultAgentDeps; tests swap out what a
+	// test machine lacks. Nil makes those commands fail.
+	AgentDeps func(dir string) (app.Deps, func(), error)
 }
 
 // newRootCmd builds the deploydeck Cobra root command and registers its
@@ -82,6 +87,7 @@ func newRootCmd(deps Deps) *cobra.Command {
 	root.AddCommand(newReleaseCmd(deps))
 	root.AddCommand(newPRCmd())
 	root.AddCommand(newJiraCmd(deps))
+	root.AddCommand(newPlanCmd(deps))
 
 	root.Version = version.String()
 
@@ -290,7 +296,28 @@ func defaultRunTUI(dir string) error {
 	exe := resolveExePath()
 	uw := composeUpdate(githubAPIBaseURL, cacheDir, version.Version, exe, runtime.GOOS, os.Getenv, osexec.LookPath)
 
-	deps := app.Deps{
+	// The terminal-only collaborators are added to the flow's own.
+	deps := composeAppDeps(runner, g, cfg, r)
+	deps.Edit = editHandoff
+	deps.CheckUpdate = uw.CheckUpdate
+	deps.CanUpgrade = uw.CanUpgrade
+	deps.ReleasesURL = update.ReleasesURL
+
+	program := tea.NewProgram(app.New(deps))
+	final, err := program.Run()
+	if err != nil {
+		return err
+	}
+	postRun(final, uw.Method, runtime.GOOS, os.Stdout, os.Stderr, runInherited)
+	return nil
+}
+
+// composeAppDeps builds the services the promotion flow runs with, shared by
+// the TUI and the non-interactive commands so both drive the same flow. What
+// only a terminal session uses (editor handoff, update check) is added by
+// defaultRunTUI.
+func composeAppDeps(runner exec.Runner, g *git.Service, cfg config.Config, r roots) app.Deps {
+	return app.Deps{
 		Git:   g,
 		SF:    salesforce.New(runner),
 		Delta: delta.New(runner),
@@ -308,25 +335,13 @@ func defaultRunTUI(dir string) error {
 		// NewChecker is a ZERO-ARG closure over the already-resolved
 		// (cfg, r) pair (design.md ADR-5): internal/app must not choose —
 		// or re-choose — a directory itself.
-		NewChecker:  func() (*prereq.Checker, error) { return newChecker(cfg, r) },
-		Edit:        editHandoff,
-		CheckUpdate: uw.CheckUpdate,
-		CanUpgrade:  uw.CanUpgrade,
-		ReleasesURL: update.ReleasesURL,
+		NewChecker: func() (*prereq.Checker, error) { return newChecker(cfg, r) },
 		// GenerateSummary backs the optional ai-pr-summary suggestion
 		// affordance; nil (composeGenerateSummary's degrade) when cfg.AI is
 		// disabled/absent.
 		GenerateSummary: composeGenerateSummary(cfg),
 		// Now is left nil: production uses the real time.Now clock.
 	}
-
-	program := tea.NewProgram(app.New(deps))
-	final, err := program.Run()
-	if err != nil {
-		return err
-	}
-	postRun(final, uw.Method, runtime.GOOS, os.Stdout, os.Stderr, runInherited)
-	return nil
 }
 
 // decideUpdate is the pure decision newCheckUpdate delegates to: a fetch error
@@ -372,6 +387,7 @@ func main() {
 		NewChecker: defaultChecker,
 		RunTUI:     defaultRunTUI,
 		Jira:       defaultJiraDeps,
+		AgentDeps:  defaultAgentDeps,
 	}
 
 	err := newRootCmd(deps).Execute()
