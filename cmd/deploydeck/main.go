@@ -56,7 +56,7 @@ type Deps struct {
 	// unavailable, instead of reaching for the real credential store.
 	Jira func() jiraDeps
 	// AgentDeps composes the app.Deps the non-interactive commands (`plan`,
-	// `promote`, `resume`) run the promotion flow with, rooted at dir, and a cleanup to call when
+	// `promote`, `resume`, `delta`, `validate`) run the flow with, rooted at dir, and a cleanup to call when
 	// the command ends. main() wires defaultAgentDeps; tests swap out what a
 	// test machine lacks. Nil makes those commands fail.
 	AgentDeps func(dir string) (app.Deps, func(), error)
@@ -90,6 +90,8 @@ func newRootCmd(deps Deps) *cobra.Command {
 	root.AddCommand(newPlanCmd(deps))
 	root.AddCommand(newPromoteCmd(deps))
 	root.AddCommand(newResumeCmd(deps))
+	root.AddCommand(newDeltaCmd(deps))
+	root.AddCommand(newValidateCmd(deps))
 
 	root.Version = version.String()
 
@@ -97,8 +99,8 @@ func newRootCmd(deps Deps) *cobra.Command {
 }
 
 // newRunsCmd builds the `runs` command group managing the local run history
-// under .deploydeck/runs/. It needs nothing from Deps — its single subcommand
-// composes config.Load + runs.NewWriter directly from the resolved cwd.
+// under .deploydeck/runs/. It needs nothing from Deps — its subcommands
+// compose config.Load + runs.NewWriter directly from the resolved cwd.
 func newRunsCmd() *cobra.Command {
 	runsCmd := &cobra.Command{
 		Use:          "runs",
@@ -106,6 +108,8 @@ func newRunsCmd() *cobra.Command {
 		SilenceUsage: true,
 	}
 	runsCmd.AddCommand(newRunsPruneCmd())
+	runsCmd.AddCommand(newRunsListCmd())
+	runsCmd.AddCommand(newRunsShowCmd())
 	return runsCmd
 }
 
@@ -171,24 +175,19 @@ var errDoctorBlocked = errors.New("doctor: one or more blocking prerequisites fa
 // newDoctorCmd builds the doctor subcommand, running every HU-001
 // local-prerequisite check via deps.NewChecker and reporting the result.
 func newDoctorCmd(deps Deps) *cobra.Command {
-	return &cobra.Command{
+	var asJSON bool
+
+	cmd := &cobra.Command{
 		Use:          "doctor",
 		Short:        "Checks local prerequisites for running deploydeck",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dir, err := os.Getwd()
-			if err != nil {
-				return fmt.Errorf("doctor: resolving working directory: %w", err)
+			if asJSON {
+				return runDoctorJSON(cmd, deps)
 			}
-
-			checker, err := deps.NewChecker(dir)
+			checks, err := doctorChecks(cmd, deps)
 			if err != nil {
-				return fmt.Errorf("doctor: %w", err)
-			}
-
-			checks, err := checker.Check(cmd.Context())
-			if err != nil {
-				return fmt.Errorf("doctor: %w", err)
+				return err
 			}
 
 			if renderPrereqChecks(cmd.OutOrStdout(), checks) {
@@ -197,6 +196,10 @@ func newDoctorCmd(deps Deps) *cobra.Command {
 			return nil
 		},
 	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the checks as one JSON document; the exit status is unchanged")
+
+	return cmd
 }
 
 // renderPrereqChecks writes one line per check to w and reports whether any

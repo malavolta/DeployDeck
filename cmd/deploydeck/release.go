@@ -50,7 +50,9 @@ func newReleaseStatusCmd(deps Deps) *cobra.Command {
 			"(see `deploydeck jira login`), the board also shows each story's Jira status, where\n" +
 			"Jira and git disagree, and the next release. Jira is only read, and it never makes\n" +
 			"the command fail: when it cannot be used the board says so in one line. --no-jira\n" +
-			"skips Jira altogether.",
+			"skips Jira altogether.\n\n" +
+			"With --json the same information, an error included, is one JSON document on\n" +
+			"standard output; the exit status is unchanged.",
 		Args:         cobra.MaximumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, positional []string) error {
@@ -61,7 +63,11 @@ func newReleaseStatusCmd(deps Deps) *cobra.Command {
 			if len(positional) == 1 {
 				args.Ticket = positional[0]
 			}
-			return runReleaseStatus(cmd.OutOrStdout(), dir, args, time.Now())
+			err = runReleaseStatus(cmd.OutOrStdout(), dir, args, time.Now())
+			if err != nil && args.JSON {
+				return jsonFailure(cmd, err)
+			}
+			return err
 		},
 	}
 
@@ -69,6 +75,7 @@ func newReleaseStatusCmd(deps Deps) *cobra.Command {
 	cmd.Flags().StringVar(&args.Release, "release", "", "release branch (without origin/) whose merged stories show as EN RELEASE")
 	cmd.Flags().BoolVar(&args.All, "all", false, "list the EN MAIN stories instead of only counting them")
 	cmd.Flags().BoolVar(&args.NoJira, "no-jira", false, "do not contact Jira: print the board from git alone")
+	cmd.Flags().BoolVar(&args.JSON, "json", false, "print the board, or the detail, as JSON")
 
 	return cmd
 }
@@ -81,6 +88,8 @@ type releaseStatusArgs struct {
 	Release string
 	All     bool
 	NoJira  bool
+	// JSON prints the board or the detail as a JSON document.
+	JSON bool
 	// Jira is not a flag: it returns the collaborators Jira is read with
 	// (credential store, environment, HTTP client), from Deps.Jira. Nil
 	// means there are none, and a configured Jira is then unavailable.
@@ -175,6 +184,13 @@ func runReleaseStatus(w io.Writer, dir string, args releaseStatusArgs, now time.
 				detailJira = fetchReleaseJira(ctx, cfg.Jira, args.Jira, []release.Story{story}, false, now)
 			}
 		}
+		if args.JSON {
+			story, found := releaseStoryByTicket(board, ticket)
+			if !found {
+				return fmt.Errorf("release status: no data for %s in the window", ticket)
+			}
+			return writeReleaseDetailJSON(w, board, story, detailJira)
+		}
 		if err := renderReleaseDetailWith(w, board, ticket, detailJira); err != nil {
 			return fmt.Errorf("release status: %w", err)
 		}
@@ -188,6 +204,9 @@ func runReleaseStatus(w io.Writer, dir string, args releaseStatusArgs, now time.
 	// The fetch time is informative: failing to read it is not fatal.
 	if fetched, ok, err := g.LastFetch(ctx, r.GitRoot); err == nil && ok {
 		view.LastFetch, view.FetchKnown = fetched, true
+	}
+	if args.JSON {
+		return writeReleaseBoardJSON(w, view)
 	}
 	renderReleaseBoard(w, view)
 	return nil

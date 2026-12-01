@@ -432,6 +432,20 @@ type Outcome struct {
 	// repository on. The model does not know it: the command fills it in.
 	Branch string `json:"branch,omitempty"`
 	Error  string `json:"error,omitempty"`
+
+	// The fields below belong to the standalone modes; a promotion has none.
+	//
+	// Mode is ModeDelta or ModeValidate.
+	Mode string `json:"mode,omitempty"`
+	// PackageXMLPath is the generated package.xml of a delta, or the manifest
+	// a validation was given. DestructiveChangesPath is the delta's
+	// destructiveChanges.xml, when it has one.
+	PackageXMLPath         string `json:"packageXmlPath,omitempty"`
+	DestructiveChangesPath string `json:"destructiveChangesPath,omitempty"`
+	// Package is the summary of a generated delta.
+	Package *OutcomePackage `json:"package,omitempty"`
+	// Validation is the result of a standalone validation.
+	Validation *ValidationSummary `json:"validation,omitempty"`
 }
 
 // OutcomeCommit is one commit of the plan.
@@ -501,6 +515,9 @@ func (m Model) Outcome() Outcome {
 	if o.Status == StatusHeld {
 		o.HoldReason = m.holdReason()
 		o.AllowedActions = m.allowedActions()
+	}
+	if m.standaloneMode != "" {
+		return m.standaloneOutcome(o)
 	}
 	return o
 }

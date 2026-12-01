@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/spf13/cobra"
+
 	"github.com/malavolta/DeployDeck/internal/app"
 	"github.com/malavolta/DeployDeck/internal/exec"
 	"github.com/malavolta/DeployDeck/internal/git"
@@ -127,6 +129,7 @@ func renderOutcome(w io.Writer, out app.Outcome) {
 	}
 
 	line("Status", out.Status)
+	line("Mode", out.Mode)
 	line("Ticket", out.Ticket)
 	line("Target", out.Target)
 	line("Org", out.Org)
@@ -149,6 +152,20 @@ func renderOutcome(w io.Writer, out app.Outcome) {
 	line("Hold", out.HoldReason)
 	line("Actions", strings.Join(out.AllowedActions, ", "))
 	list("Conflicts", bulleted(out.ConflictedFiles))
+	line("Package", out.PackageXMLPath)
+	line("Destructive", out.DestructiveChangesPath)
+	if p := out.Package; p != nil {
+		list("Types", packageTypeLines(p.Types))
+		list("Destructive types", packageTypeLines(p.DestructiveTypes))
+		line("Sensitive", strings.Join(p.SensitiveTypes, ", "))
+		list("Outside source dirs", bulleted(p.OutsideSourceDirs))
+		if p.Empty {
+			line("Empty", "yes")
+		}
+	}
+	if out.Validation != nil {
+		renderValidation(w, *out.Validation)
+	}
 	line("Run", out.RunID)
 	line("Job", out.JobID)
 	line("PR", out.PRURL)
@@ -164,4 +181,105 @@ func bulleted(items []string) []string {
 		out[i] = "- " + item
 	}
 	return out
+}
+
+func packageTypeLines(types []app.OutcomePackageType) []string {
+	out := make([]string, len(types))
+	for i, t := range types {
+		out[i] = fmt.Sprintf("%s  %d", t.Name, t.Members)
+	}
+	return out
+}
+
+// renderValidation writes a validation result in the layout of
+// renderOutcome: the verdict, the counters and one line per failure.
+func renderValidation(w io.Writer, v app.ValidationSummary) {
+	result := v.Status
+	if v.Summary != "" {
+		result += ": " + v.Summary
+	}
+	if v.TimedOut {
+		result += " (timed out)"
+	}
+	fmt.Fprintf(w, "%-8s %s\n", "Result:", result)
+	if v.Hint != "" {
+		fmt.Fprintf(w, "%-8s %s\n", "Hint:", v.Hint)
+	}
+	fmt.Fprintf(w, "Components: %d/%d (errors: %d)\n", v.ComponentsDeployed, v.ComponentsTotal, v.ComponentErrors)
+	fmt.Fprintf(w, "%-8s %d/%d (errors: %d)\n", "Tests:", v.TestsCompleted, v.TestsTotal, v.TestErrors)
+
+	section := func(label string, lines []string) {
+		if len(lines) == 0 {
+			return
+		}
+		fmt.Fprintf(w, "%s:\n", label)
+		for _, l := range lines {
+			fmt.Fprintf(w, "  - %s\n", l)
+		}
+	}
+	var components, tests, coverage []string
+	for _, f := range v.ComponentFailures {
+		l := fmt.Sprintf("%s (%s): %s", f.Component, f.Type, f.Message)
+		if f.ProblemType == "Warning" {
+			l = "warning: " + l
+		}
+		if f.File != "" {
+			l += " " + f.File
+			if f.Line > 0 {
+				l += fmt.Sprintf(":%d", f.Line)
+				if f.Column > 0 {
+					l += fmt.Sprintf(":%d", f.Column)
+				}
+			}
+		}
+		components = append(components, l)
+	}
+	for _, f := range v.TestFailures {
+		tests = append(tests, fmt.Sprintf("%s.%s: %s", f.Class, f.Method, f.Message))
+	}
+	for _, c := range v.CoverageWarnings {
+		if c.Name != "" {
+			coverage = append(coverage, fmt.Sprintf("[%s] %s", c.Name, c.Message))
+		} else {
+			coverage = append(coverage, c.Message)
+		}
+	}
+	section("Component failures", components)
+	section("Test failures", tests)
+	section("Coverage", coverage)
+	if v.ErrorMessage != "" {
+		msg := v.ErrorMessage
+		if v.ErrorStatusCode != "" {
+			msg = "(" + v.ErrorStatusCode + ") " + msg
+		}
+		fmt.Fprintf(w, "Org error: %s\n", msg)
+	}
+}
+
+// writeJSONDoc writes v as the one JSON document of a --json command.
+func writeJSONDoc(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return fmt.Errorf("writing the result: %w", err)
+	}
+	return nil
+}
+
+// jsonError is the JSON document of a read-only command that failed.
+type jsonError struct {
+	Error string `json:"error"`
+}
+
+// jsonFailure reports err the --json way for the commands that do not print
+// an app.Outcome: the error is the document on standard output, nothing goes
+// to standard error, and the exit status is 1.
+func jsonFailure(cmd *cobra.Command, err error) error {
+	// The document is the report: neither cobra nor main prints it again.
+	cmd.SilenceErrors = true
+	if werr := writeJSONDoc(cmd.OutOrStdout(), jsonError{Error: err.Error()}); werr != nil {
+		return werr
+	}
+	return exitError{code: 1}
 }
