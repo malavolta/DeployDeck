@@ -1254,3 +1254,82 @@ func TestWriter_Discard_RemovesOnlyARunThatNeverValidated(t *testing.T) {
 		t.Fatalf("the runs directory must survive: %v", err)
 	}
 }
+
+// TestWriter_Discard_RejectsAnythingThatIsNotARunID: Discard only ever
+// removes one run directory of its own store, whatever it is handed.
+func TestWriter_Discard_RejectsAnythingThatIsNotARunID(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	root := filepath.Join(base, ".deploydeck", "runs")
+	other := filepath.Join(base, ".deploydeck", "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustSave(t, w, runs.Record{RunID: "a", Ticket: "T"})
+	for _, p := range []string{filepath.Join(other, "run.json"), filepath.Join(root, "run.json")} {
+		if err := os.WriteFile(p, []byte(`{"runId":"x"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, id := range []string{"", ".", "..", "../other", "a/../a", "a/", "/a", "./a", "a/.", "..\\other", "nope"} {
+		if err := w.Discard(id); err == nil {
+			t.Errorf("Discard(%q) must fail", id)
+		}
+	}
+	for _, p := range []string{filepath.Join(other, "run.json"), filepath.Join(root, "a", "run.json"), filepath.Join(root, "run.json")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed", p)
+		}
+	}
+}
+
+// TestWriter_Discard_RefusesARecordThatIsMoreThanACollision: only the bare
+// record of a branch collision may be discarded. Anything that says the run
+// went further (a job, a phase, a PR, a mode, a status, persisted reports or
+// any other file next to run.json) is refused and left untouched.
+func TestWriter_Discard_RefusesARecordThatIsMoreThanACollision(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	root := filepath.Join(base, ".deploydeck", "runs")
+
+	for id, rec := range map[string]runs.Record{
+		"job":      {RunID: "job", JobID: "J"},
+		"phase":    {RunID: "phase", Phase: "done", Commits: []string{"a"}, HoldPoint: "package_review"},
+		"conflict": {RunID: "conflict", Phase: "git-conflict", Commits: []string{"a"}},
+		"mode":     {RunID: "mode", Mode: "delta", ManifestPath: "p"},
+		"status":   {RunID: "status", Status: "Failed"},
+		"pr":       {RunID: "pr", PRUrl: "https://x/pull/1", CreatedAt: time.Now()},
+	} {
+		mustSave(t, w, rec)
+		before, _ := os.ReadFile(filepath.Join(root, id, "run.json"))
+		if err := w.Discard(id); err == nil {
+			t.Errorf("Discard(%s) must be refused", id)
+		}
+		if after, err := os.ReadFile(filepath.Join(root, id, "run.json")); err != nil || string(after) != string(before) {
+			t.Errorf("%s: a refused record must be left untouched (err %v)", id, err)
+		}
+	}
+
+	for _, companion := range []string{"report-001.json", "validate.json", "cancel.json"} {
+		id := "with-" + companion
+		mustSave(t, w, runs.Record{RunID: id, HoldPoint: "branch_collision"})
+		if err := os.WriteFile(filepath.Join(root, id, companion), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Discard(id); err == nil {
+			t.Errorf("a record with %s must not be discarded", companion)
+		}
+		if _, err := os.Stat(filepath.Join(root, id, companion)); err != nil {
+			t.Errorf("%s was removed", companion)
+		}
+	}
+
+	mustSave(t, w, runs.Record{RunID: "bare", Ticket: "PROJ-1", Target: "UAT", Commits: []string{"a"}, HoldPoint: "branch_collision", CreatedAt: time.Now()})
+	if err := w.Discard("bare"); err != nil {
+		t.Fatalf("a bare collision record is discarded: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bare")); !os.IsNotExist(err) {
+		t.Fatalf("the bare record must be gone (err %v)", err)
+	}
+}

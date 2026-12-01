@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/delta"
@@ -88,6 +91,8 @@ type holdEnv struct {
 	reportFails  bool
 	pushFails    bool
 	emptyPackage bool
+	// openPR: the promotion branch already has an open PR on GitHub.
+	openPR bool
 }
 
 const (
@@ -159,8 +164,14 @@ func newHoldEnv(t *testing.T, cfg config.Config) *holdEnv {
 			return execpkg.CommandResult{Stdout: []byte("Logged in")}, true
 		case hasPrefix(req.Args, "pr", "create"):
 			return execpkg.CommandResult{Stdout: []byte(holdPRURL + "\n")}, true
+		case hasPrefix(req.Args, "pr", "view") && e.openPR && len(req.Args) > 4 && req.Args[4] == "url,state":
+			return execpkg.CommandResult{Stdout: []byte(`{"url":"` + holdPRURL + `","state":"OPEN"}`)}, true
+		case hasPrefix(req.Args, "pr", "view") && e.openPR && len(req.Args) > 4 && req.Args[4] == "comments":
+			return execpkg.CommandResult{Stdout: []byte(`{"comments":[]}`)}, true
 		case hasPrefix(req.Args, "pr", "view"):
 			return execpkg.CommandResult{ExitCode: 1, Stderr: []byte("no pull requests found")}, true
+		case hasPrefix(req.Args, "pr", "comment"):
+			return execpkg.CommandResult{Stdout: []byte(holdPRURL + "#c1\n")}, true
 		}
 		return execpkg.CommandResult{}, false
 	}}
@@ -244,9 +255,17 @@ func (e *holdEnv) runJSON(runID string) string {
 }
 
 // outward counts the effects a resume must never have before a key: a push, a
-// PR and a validation.
+// validation, a PR and a PR comment.
 func (e *holdEnv) outward(gitMark, sfMark, ghMark int) int {
-	return e.git.since(gitMark, "push") + e.sf.since(sfMark, "project", "deploy", "validate") + e.gh.since(ghMark, "pr", "create")
+	return e.git.since(gitMark, "push") + e.sf.since(sfMark, "project", "deploy", "validate") +
+		e.gh.since(ghMark, "pr", "create") + e.gh.since(ghMark, "pr", "comment")
+}
+
+// gated makes UAT a gate-enabled target: a successful validation owes its PR
+// the validation comment.
+func gated(c config.Config) config.Config {
+	c.Gates = map[string]config.GateConfig{"UAT": {Enabled: true}}
+	return c
 }
 
 func holdConfig(stops ...string) config.Config {
@@ -265,6 +284,8 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 		name string
 		// stops are the configured stops that make the run hold.
 		stops []string
+		// gate makes the target gate-enabled.
+		gate bool
 		// setup runs before the run starts.
 		setup func(e *holdEnv)
 		// before runs between the two processes.
@@ -334,6 +355,19 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 			keys:   []string{"p"},
 		},
 		{
+			// The branch got its PR between the two processes: the comment
+			// the validation owes it is still not posted by the resume.
+			name:   "validation succeeded on a gated target",
+			stops:  []string{config.CheckpointPush},
+			gate:   true,
+			before: func(e *holdEnv) { e.openPR = true },
+			hold:   "succeeded",
+			screen: "succeeded",
+			paused: true,
+			rerun:  func(e *holdEnv, mk marks) bool { return e.sf.since(mk.sf, "project", "deploy", "report") == 1 },
+			keys:   []string{"p"},
+		},
+		{
 			name:   "validation failed",
 			setup:  func(e *holdEnv) { e.reportStatus = "Failed" },
 			hold:   "failed",
@@ -365,7 +399,11 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newHoldEnv(t, holdConfig(tc.stops...))
+			cfg := holdConfig(tc.stops...)
+			if tc.gate {
+				cfg = gated(cfg)
+			}
+			e := newHoldEnv(t, cfg)
 			if tc.setup != nil {
 				tc.setup(e)
 			}
@@ -408,7 +446,7 @@ func TestResumeHold_EveryHoldPoint(t *testing.T) {
 					e.git.calls[mk.git:], e.sf.calls[mk.sf:], e.gh.calls[mk.gh:])
 			}
 			if n := e.outward(mk.git, mk.sf, mk.gh); n != 0 {
-				t.Fatalf("a resume must not push, validate or create a PR before a key, got %d such calls", n)
+				t.Fatalf("a resume must not push, validate, create a PR or comment on one before a key, got %d such calls", n)
 			}
 			if got := m.Outcome().RunID; got != rec.RunID {
 				t.Fatalf("the resumed run is %q, want %q", got, rec.RunID)
@@ -836,5 +874,513 @@ func TestResumeHold_ReuseOverAnEarlierRunDropsTheCollisionRecord(t *testing.T) {
 	if strings.Join(got.Commits, ",") != "aaa,bbb" || len(got.CommitSubjects) != 2 || got.CommitSubjects[0] != "" ||
 		got.CommitSubjects[1] != "PROJ-1 add B" || !got.Reused || got.HoldPoint != "" || !got.CreatedAt.Equal(created) {
 		t.Fatalf("the earlier run must be extended in place: %+v", got)
+	}
+}
+
+// TestResumeHold_ValidationCommentWaitsForAKey: on a gate-enabled target the
+// result screen owes the PR its validation comment. A resume does not post
+// it; the key that continues the run does, once.
+func TestResumeHold_ValidationCommentWaitsForAKey(t *testing.T) {
+	e := newHoldEnv(t, gated(flowConfig()))
+	m := e.start()
+	for i := 0; i < 3; i++ {
+		m = e.key(m, "enter")
+	}
+	if m.State() != StateSucceeded {
+		t.Fatalf("want the result screen, got %v", m.State())
+	}
+	if n := e.gh.since(0, "pr", "comment"); n != 0 {
+		t.Fatalf("no PR exists yet: nothing to comment on, got %d comments", n)
+	}
+
+	// The PR appears between the two processes.
+	e.openPR = true
+	gitRun(t, e.dir, "checkout", "main")
+	h := e.history(e.fresh())
+	ghMark := len(e.gh.calls)
+	m = e.key(h, "enter")
+	if m.State() != StateSucceeded {
+		t.Fatalf("resumed on %v, want the result screen", m.State())
+	}
+	if n := e.gh.since(ghMark, "pr", "comment"); n != 0 {
+		t.Fatalf("a resume posted %d PR comment(s) before any key on the rebuilt screen", n)
+	}
+	// Messages that are not keys do not post it either.
+	for _, msg := range []tea.Msg{tea.WindowSizeMsg{Width: 100, Height: 40}, spinnerTickMsg{}, pollTickMsg{}} {
+		next, cmd := m.Update(msg)
+		m = settleCmds(t, next.(Model), cmd)
+	}
+	if n := e.gh.since(ghMark, "pr", "comment"); n != 0 {
+		t.Fatalf("a message that is not a key posted %d PR comment(s)", n)
+	}
+
+	m = e.key(m, "p")
+	if m.State() != StatePushPreparation || e.gh.since(ghMark, "pr", "comment") != 1 {
+		t.Fatalf("continuing posts the comment once: state %v, comments %d", m.State(), e.gh.since(ghMark, "pr", "comment"))
+	}
+	m = e.key(m, "esc")
+	m = e.key(m, "p")
+	if n := e.gh.since(ghMark, "pr", "comment"); n != 1 {
+		t.Fatalf("the comment is owed once, got %d", n)
+	}
+}
+
+// TestResumeHold_LeftoverCollisionRecordIsNotAnEarlierRun: a session that
+// quit on a collision leaves its record. A later collision for the same
+// branch replaces it, and a reuse still extends the branch's real run.
+func TestResumeHold_LeftoverCollisionRecordIsNotAnEarlierRun(t *testing.T) {
+	w := runs.NewWriter(t.TempDir())
+	created := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	prior := runs.Record{RunID: "PROJ-1-to-UAT-earlier", Ticket: "PROJ-1", Target: "UAT", JobID: "J0", Status: "Succeeded", Commits: []string{"aaa"}, PickTotal: 1, Phase: "done", CreatedAt: created}
+	if err := w.Save(prior); err != nil {
+		t.Fatal(err)
+	}
+	picked := discovered("bbb", "bbb", "PROJ-1 add B", false)
+	clk := &fakeClock{t: time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)}
+	deps := Deps{Dir: "/repo", Config: testConfig(), Runs: w, Now: clk.now}
+
+	// Session 1 quits on the collision.
+	m := planPreview(deps)
+	m.plan.SelectedCommits = []git.DiscoveredCommit{picked}
+	m.runs = []runs.Record{prior}
+	m, _ = press(m, "enter")
+	m, _ = send(m, branchCreatedMsg{err: git.ErrPromotionBranchExists})
+	press(m, "q")
+	recs, _ := w.List()
+	if len(recs) != 2 || recs[0].HoldPoint != "branch_collision" {
+		t.Fatalf("session 1 leaves its collision record: %+v", recs)
+	}
+	leftover := recs[0].RunID
+
+	// Session 2 collides again, later.
+	clk.advance(time.Hour)
+	m2 := planPreview(deps)
+	m2.plan.SelectedCommits = []git.DiscoveredCommit{picked}
+	m2.runs, _ = w.List()
+	m2, _ = press(m2, "enter")
+	m2, _ = send(m2, branchCreatedMsg{err: git.ErrPromotionBranchExists})
+	recs, _ = w.List()
+	if len(recs) != 2 || recs[0].HoldPoint != "branch_collision" || recs[0].RunID == leftover || recs[1].RunID != prior.RunID {
+		t.Fatalf("the new collision must replace the leftover one: %+v", recs)
+	}
+
+	m2, _ = send(m2, reuseReadyMsg{ffResult: git.FFUpToDate, remaining: []git.DiscoveredCommit{picked}})
+	recs, _ = w.List()
+	if m2.runID != prior.RunID || len(recs) != 1 || recs[0].RunID != prior.RunID {
+		t.Fatalf("the reuse must extend the earlier validated run and leave no collision record: runID %q, %+v", m2.runID, recs)
+	}
+	if got := strings.Join(recs[0].Commits, ","); got != "aaa,bbb" {
+		t.Fatalf("commits = %s, want aaa,bbb with no duplicate", got)
+	}
+}
+
+// TestResumeHold_ReuseWithNothingNewKeepsACompleteRecord: a reuse that finds
+// every commit already on the branch still is a run. Its record has a phase
+// and, once delivered through the PR that was already open, the PR URL.
+func TestResumeHold_ReuseWithNothingNewKeepsACompleteRecord(t *testing.T) {
+	w := runs.NewWriter(t.TempDir())
+	prior := runs.Record{RunID: "PROJ-1-to-UAT-earlier", Ticket: "PROJ-1", Target: "UAT", JobID: "J0", Status: "Succeeded", Commits: []string{"aaa"}, PickTotal: 1, Phase: "done", CreatedAt: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)}
+	if err := w.Save(prior); err != nil {
+		t.Fatal(err)
+	}
+	m := planPreview(Deps{Dir: "/repo", Config: testConfig(), Runs: w})
+	m.plan.SelectedCommits = []git.DiscoveredCommit{discovered("aaa", "aaa", "PROJ-1 add A", false)}
+	m.runs = []runs.Record{prior}
+	m, _ = press(m, "enter")
+	m, _ = send(m, branchCreatedMsg{err: git.ErrPromotionBranchExists})
+	m, _ = send(m, reuseReadyMsg{ffResult: git.FFUpToDate})
+	if m.State() != StatePushPreparation {
+		t.Fatalf("nothing new goes to the push confirmation, got %v", m.State())
+	}
+	rec, err := w.Load(m.runID)
+	if err != nil || m.runID == prior.RunID {
+		t.Fatalf("the run keeps the record its collision created: runID %q err %v", m.runID, err)
+	}
+	if rec.Phase != "done" || !rec.Reused || rec.HoldPoint != "push_preparation" {
+		t.Fatalf("the record of a reuse with nothing new: %+v", rec)
+	}
+
+	m, _ = press(m, "p")
+	m, _ = send(m, pushDoneMsg{})
+	m, _ = send(m, prepDoneMsg{auth: github.AuthAuthenticated, prOpen: true, prURL: holdPRURL})
+	rec, _ = w.Load(m.runID)
+	if rec.PRUrl != holdPRURL || rec.HoldPoint != "" || rec.Phase != "done" || !rec.Pushed {
+		t.Fatalf("delivered through the open PR, the record carries its URL: %+v", rec)
+	}
+	if untouched, _ := w.Load(prior.RunID); untouched.PRUrl != "" || len(untouched.Commits) != 1 {
+		t.Fatalf("the earlier run is left as it was: %+v", untouched)
+	}
+	if v := historyModel([]runs.Record{rec}).View(); !strings.Contains(v, "completado") || strings.Contains(v, "Enter reanudar") {
+		t.Fatalf("the history shows a finished run:\n%s", v)
+	}
+}
+
+// TestResumeHold_OlderResumePathsKeepTheHoldFields: a run resumed by its
+// live cherry-pick or by its job in flight keeps what its record stored for a
+// rebuild; the next hold write does not wipe it.
+func TestResumeHold_OlderResumePathsKeepTheHoldFields(t *testing.T) {
+	base := runs.Record{
+		RunID: "PROJ-1-to-UAT-x", Ticket: "PROJ-1", Target: "UAT", Alias: "UAT_SBX", Commits: []string{"aaa"}, PickTotal: 1,
+		HoldPoint: "queue_review", Reused: true, Pushed: true, EmptyOverride: true,
+		PackageXMLPath: "pkg/package.xml", DestructiveChangesPath: "pkg/destructiveChanges.xml",
+		Auto: true, PRUrl: "https://x/pull/1", CreatedAt: time.Now(),
+	}
+	check := func(t *testing.T, w *runs.Writer, wantHold string) {
+		t.Helper()
+		got, err := w.Load(base.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.HoldPoint != wantHold {
+			t.Fatalf("holdPoint = %q, want %q", got.HoldPoint, wantHold)
+		}
+		if !got.Reused || !got.Pushed || !got.EmptyOverride || got.PackageXMLPath != base.PackageXMLPath ||
+			got.DestructiveChangesPath != base.DestructiveChangesPath {
+			t.Fatalf("reused, pushed, the override or the delta paths were lost: %+v", got)
+		}
+		if !got.Auto || got.PRUrl != base.PRUrl || len(got.Commits) != 1 {
+			t.Fatalf("the rest of the record changed: %+v", got)
+		}
+	}
+
+	t.Run("job in flight", func(t *testing.T) {
+		w := runs.NewWriter(t.TempDir())
+		rec := base
+		rec.JobID, rec.Status, rec.Phase = "JOB1", "InProgress", "validating"
+		if err := w.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		m := New(Deps{Dir: "/repo", Config: testConfig(), Runs: w, SF: reportSF(t, "JOB1", "UAT_SBX", "InProgress")})
+		m.state = StateRunHistory
+		m.runs = []runs.Record{rec}
+		m, _ = press(m, "enter")
+		if m.State() != StateValidationPolling {
+			t.Fatalf("want polling, got %v", m.State())
+		}
+		m, _ = send(m, succeededReport())
+		if m.State() != StateSucceeded {
+			t.Fatalf("want the result screen, got %v", m.State())
+		}
+		check(t, w, "succeeded")
+		if got, _ := w.Load(rec.RunID); got.JobID != "JOB1" {
+			t.Fatalf("job id lost: %+v", got)
+		}
+	})
+
+	t.Run("conflict", func(t *testing.T) {
+		w := runs.NewWriter(t.TempDir())
+		rec := base
+		rec.Phase, rec.HoldPoint = "git-conflict", "cherry_pick_conflict"
+		if err := w.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+		m := New(Deps{Dir: "/repo", Config: testConfig(), Runs: w})
+		m.state = StateRunHistory
+		m.repoState = git.RepoState{InProgress: true, CurrentSHA: "aaa"}
+		m.runs = []runs.Record{rec}
+		m, _ = press(m, "enter")
+		if m.State() != StateCherryPickConflict {
+			t.Fatalf("want the conflict, got %v", m.State())
+		}
+		// Resolved outside; the verification comes back.
+		m, _ = send(m, repoStateMsg{state: git.RepoState{Clean: true}})
+		m, _ = send(m, verifyDoneMsg{})
+		if m.State() != StatePickVerification {
+			t.Fatalf("want the verification, got %v", m.State())
+		}
+		check(t, w, "pick_verification")
+	})
+}
+
+// TestResumeHold_UncommittedChangesRefuseACheckout: a resume that has to
+// switch branches would carry the user's uncommitted work onto the promotion
+// branch, so it is refused while tracked files have changes.
+func TestResumeHold_UncommittedChangesRefuseACheckout(t *testing.T) {
+	head := func(e *holdEnv) string { return gitOutput(t, e.dir, "rev-parse", "--abbrev-ref", "HEAD") }
+	for _, tc := range []struct {
+		name, file string
+		staged     bool
+		// reason is what the history says; empty when git's own refusal is shown.
+		reason string
+	}{
+		// base.txt is the same on both branches: git would switch and carry it.
+		{"an edit git would carry over", "base.txt", false, "cambios sin confirmar"},
+		{"a staged new file", "new.cls", true, "cambios sin confirmar"},
+		// a.cls only exists on the promotion branch: git refuses to overwrite
+		// the untracked copy.
+		{"an untracked file the branch would overwrite", "a.cls", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHoldEnv(t, flowConfig())
+			e.start()
+			rec := e.record()
+			before := e.runJSON(rec.RunID)
+			gitRun(t, e.dir, "checkout", "main")
+			writeFile(t, e.dir, tc.file, "user edit\n")
+			if tc.staged {
+				gitRun(t, e.dir, "add", tc.file)
+			}
+
+			gitMark := len(e.git.calls)
+			m := e.key(e.history(e.fresh()), "enter")
+			if m.State() != StateRunHistory || m.ResumeErr() == nil {
+				t.Fatalf("the resume must be refused, got %v (err %v) on %s", m.State(), m.ResumeErr(), head(e))
+			}
+			if !strings.Contains(m.View(), tc.reason) {
+				t.Fatalf("the history must say why:\n%s", m.View())
+			}
+			if tc.reason != "" && e.git.since(gitMark, "checkout") != 0 {
+				t.Fatal("a resume refused for uncommitted changes must not try a checkout")
+			}
+			if head(e) != "main" {
+				t.Fatalf("a refused resume must not switch branches, HEAD is %s", head(e))
+			}
+			if e.runJSON(rec.RunID) != before {
+				t.Fatal("a refused resume must leave the record untouched")
+			}
+		})
+	}
+
+	t.Run("no checkout needed", func(t *testing.T) {
+		e := newHoldEnv(t, flowConfig())
+		e.start()
+		// Still on the promotion branch, with work in progress on it.
+		writeFile(t, e.dir, "base.txt", "base\nuser edit\n")
+		m := e.key(e.history(e.fresh()), "enter")
+		if m.State() != StatePickVerification || m.ResumeErr() != nil {
+			t.Fatalf("already on its branch the run resumes, got %v (err %v)", m.State(), m.ResumeErr())
+		}
+	})
+
+	t.Run("untracked files do not count", func(t *testing.T) {
+		e := newHoldEnv(t, flowConfig())
+		e.start()
+		gitRun(t, e.dir, "checkout", "main")
+		writeFile(t, e.dir, "notes.txt", "mine\n")
+		m := e.key(e.history(e.fresh()), "enter")
+		if m.State() != StatePickVerification || head(e) != holdBranch {
+			t.Fatalf("untracked files must not refuse a resume, got %v on %s (err %v)", m.State(), head(e), m.ResumeErr())
+		}
+	})
+}
+
+// TestResumeHold_MidCherryPickIsRefused: with a cherry-pick of another run in
+// progress nothing is checked, nothing is restored and no command runs.
+func TestResumeHold_MidCherryPickIsRefused(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	rec := runs.Record{RunID: "PROJ-1-to-UAT-x", Ticket: "PROJ-1", Target: "UAT", Alias: "UAT_SBX", Phase: "done", Commits: []string{"aaa"}, HoldPoint: "package_review", CreatedAt: time.Now()}
+	if err := w.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(base, ".deploydeck", "runs", rec.RunID, "run.json")
+	before, _ := os.ReadFile(p)
+	m := New(Deps{Dir: "/repo", Config: testConfig(), Runs: w})
+	m.state = StateRunHistory
+	m.runs = []runs.Record{rec}
+	m.repoState = git.RepoState{InProgress: true, CurrentSHA: "zzz"}
+	m, cmd := press(m, "enter")
+	after, _ := os.ReadFile(p)
+	if m.State() != StateRunHistory || m.ResumeErr() == nil || cmd != nil || string(before) != string(after) || m.runID != "" {
+		t.Fatalf("mid cherry-pick must refuse untouched: state %v err %v cmd %v runID %q", m.State(), m.ResumeErr(), cmd != nil, m.runID)
+	}
+	if !strings.Contains(m.View(), "cherry-pick en curso") {
+		t.Fatalf("the history must say why:\n%s", m.View())
+	}
+}
+
+// TestResumeHold_PendingResumeIgnoresKeys: while a resume is being checked the
+// history takes no key, so the user cannot leave it and have HEAD move behind
+// their back. ctrl+c still interrupts.
+func TestResumeHold_PendingResumeIgnoresKeys(t *testing.T) {
+	e := newHoldEnv(t, flowConfig())
+	e.start()
+	gitRun(t, e.dir, "checkout", "main")
+	pending, cmd := press(e.history(e.fresh()), "enter")
+	if pending.Waiting() || !strings.Contains(pending.View(), "Reanudando") {
+		t.Fatalf("the resume should be pending:\n%s", pending.View())
+	}
+	if v := pending.View(); !strings.Contains(v, "ctrl+c") || strings.Contains(v, "Esc volver") || strings.Contains(v, "? ayuda") {
+		t.Fatalf("a pending resume only offers ctrl+c:\n%s", v)
+	}
+	for _, k := range []string{"esc", "q", "enter", "down", "up", "d", "r", "x", "?"} {
+		next, kc := press(pending, k)
+		if kc != nil || next.State() != StateRunHistory || next.View() != pending.View() {
+			t.Fatalf("%q must be ignored while the resume is pending: state %v cmd %v", k, next.State(), kc != nil)
+		}
+	}
+	if _, quit := press(pending, "ctrl+c"); !isQuit(quit) {
+		t.Fatal("ctrl+c must still interrupt")
+	}
+
+	m := settleCmds(t, pending, cmd)
+	if m.State() != StatePickVerification || gitOutput(t, e.dir, "rev-parse", "--abbrev-ref", "HEAD") != holdBranch {
+		t.Fatalf("the resume completes on its screen, got %v", m.State())
+	}
+}
+
+// TestResumeHold_WhichRecordsAreOffered: a held promotion or re-promotion is
+// resumable; a standalone run and a delivered one are not.
+func TestResumeHold_WhichRecordsAreOffered(t *testing.T) {
+	offered := func(rec runs.Record) bool {
+		return strings.Contains(historyModel([]runs.Record{rec}).View(), "Enter reanudar")
+	}
+	rec := runs.Record{RunID: "r", Ticket: "PROJ-1", Target: "UAT", Phase: "done", HoldPoint: "package_review", CreatedAt: time.Now()}
+	if !offered(rec) {
+		t.Error("a held promotion must be resumable")
+	}
+	rePromotion := rec
+	rePromotion.SourceRunID = "earlier"
+	if !offered(rePromotion) {
+		t.Error("a held re-promotion must be resumable")
+	}
+	for _, mode := range []string{"delta", "validate"} {
+		r := rec
+		r.Mode = mode
+		if offered(r) {
+			t.Errorf("mode %s must not be resumable", mode)
+		}
+	}
+	delivered := rec
+	delivered.HoldPoint, delivered.PRUrl = "", "https://x/pull/1"
+	if offered(delivered) {
+		t.Error("a delivered run must not be resumable")
+	}
+	// The hold point is what decides, whatever else the record carries.
+	inconsistent := delivered
+	inconsistent.HoldPoint, inconsistent.Pushed = "push_preparation", true
+	if !offered(inconsistent) {
+		t.Error("a record that names a hold point is resumable")
+	}
+}
+
+// TestResumeHold_ResumedCollisionCancelled: cancelling a collision that was
+// resumed drops its record like cancelling a live one, and the screens the
+// user steps back through afterwards work without a run.
+func TestResumeHold_ResumedCollisionCancelled(t *testing.T) {
+	e := newHoldEnv(t, flowConfig())
+	gitRun(t, e.dir, "branch", holdBranch, "origin/UAT")
+	e.start()
+	m := e.key(e.history(e.fresh()), "enter")
+	if m.State() != StateBranchCollision {
+		t.Fatalf("want the collision, got %v", m.State())
+	}
+	m = e.key(m, "esc")
+	if recs, _ := e.store.List(); m.State() != StatePlanPreview || len(recs) != 0 || m.Outcome().RunID != "" {
+		t.Fatalf("esc cancels to the plan and leaves no run: %v %+v", m.State(), recs)
+	}
+	if v := m.View(); !strings.Contains(v, "PROJ-1") || !strings.Contains(v, holdBranch) {
+		t.Fatalf("the plan of the resumed run is still shown:\n%s", v)
+	}
+	for _, want := range []State{StateTargetSelection, StateCommitSelection} {
+		m = e.key(m, "esc")
+		if m.State() != want || m.View() == "" {
+			t.Fatalf("esc should step back to %v, got %v", want, m.State())
+		}
+	}
+}
+
+// TestResumeHold_FailedQueueOnAResumedRun: the queue query of a rebuild fails.
+// Nothing is validated; the run waits on the queue with the failure as the
+// reason, as an automatic run does outside a resume.
+func TestResumeHold_FailedQueueOnAResumedRun(t *testing.T) {
+	m := queueLoading(t, autoConfig())
+	m.pilot = pilot{auto: true, paused: true, hold: holdResumed}
+	m.resume.toQueue = true
+	m, cmd := send(m, queueDoneMsg{err: errors.New("boom")})
+	if m.State() != StateQueueReview || len(drain(cmd)) != 0 || m.resume.toQueue {
+		t.Fatalf("a failed queue query must wait on the queue review, got %v", m.State())
+	}
+	requirePause(t, m, holdQueueFailed)
+	for _, msg := range []tea.Msg{spinnerTickMsg{}, pollTickMsg{}, tea.WindowSizeMsg{Width: 100, Height: 40}} {
+		if m, _ = send(m, msg); m.State() != StateQueueReview {
+			t.Fatalf("a message that is not a key moved the run to %v", m.State())
+		}
+	}
+}
+
+// TestResumeHold_PilotHonoursRecordAndConfig: the pilot of a resumed run is
+// automatic only when the record and today's configuration both say so, and
+// then it is paused. No message that is not a key moves the run.
+func TestResumeHold_PilotHonoursRecordAndConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recAuto bool
+		source  string
+		cfg     config.Config
+		want    pilot
+	}{
+		{"auto rec, auto cfg", true, "", autoConfig(), pilot{auto: true, paused: true, hold: holdResumed}},
+		{"auto rec, manual cfg", true, "", testConfig(), pilot{}},
+		{"manual rec, auto cfg", false, "", autoConfig(), pilot{}},
+		// A re-promotion is never automatic, whatever its record claims.
+		{"re-promotion, auto cfg", true, "PROJ-1-to-INT-earlier", autoConfig(), pilot{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := runs.Record{RunID: "x", Ticket: "PROJ-1", Target: "UAT", Alias: "UAT_SBX", JobID: "JOB1", Status: "Succeeded", Phase: "done",
+				Commits: []string{"aaa"}, HoldPoint: "succeeded", Auto: tc.recAuto, SourceRunID: tc.source, CreatedAt: time.Now()}
+			m := New(Deps{Dir: "/repo", Config: tc.cfg, SF: reportSF(t, "JOB1", "UAT_SBX", "Succeeded")})
+			m.state = StateRunHistory
+			m.runs = []runs.Record{rec}
+			next, cmd := press(m, "enter")
+			m = settleCmds(t, next, cmd)
+			if m.State() != StateSucceeded || m.pilot != tc.want {
+				t.Fatalf("state=%v pilot=%+v want %+v", m.State(), m.pilot, tc.want)
+			}
+			if m.sourceRunID != tc.source {
+				t.Fatalf("sourceRunID = %q, want %q", m.sourceRunID, tc.source)
+			}
+			for _, msg := range []tea.Msg{spinnerTickMsg{}, pollTickMsg{}, tickMsg{}, succeededReport(), queueDoneMsg{}} {
+				m, _ = send(m, msg)
+			}
+			if m.State() != StateSucceeded {
+				t.Fatalf("a non-key message moved the resumed run to %v", m.State())
+			}
+			// The key continues it; only an automatic run goes on by itself.
+			m, _ = press(m, "p")
+			wantPhase := pushConfirm
+			if tc.want.auto {
+				wantPhase = pushPushing
+			}
+			if m.State() != StatePushPreparation || m.pushPhase != wantPhase {
+				t.Fatalf("p: state %v phase %v, want push phase %v", m.State(), m.pushPhase, wantPhase)
+			}
+		})
+	}
+}
+
+// TestResumeHold_FailedHoldWriteIsRetried: a hold that could not be written
+// is written by the next message, not forgotten.
+func TestResumeHold_FailedHoldWriteIsRetried(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	storeDir := t.TempDir()
+	w := runs.NewWriter(storeDir)
+	rec := runs.Record{RunID: "PROJ-1-to-UAT-held", Ticket: "PROJ-1", Target: "UAT", Alias: "UAT_SBX", Commits: []string{"abc123"}, Phase: "done", CreatedAt: time.Now()}
+	if err := w.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+	m := New(Deps{Dir: "/repo", Config: testConfig(), Runs: w})
+	m.state = StatePackageReview
+	m.runID = rec.RunID
+	m.plan = git.DeploymentPlan{Ticket: "PROJ-1", TargetBranch: "UAT", SandboxAlias: "UAT_SBX", PromotionBranch: holdBranch}
+
+	path := filepath.Join(storeDir, ".deploydeck", "runs", rec.RunID, "run.json")
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	m, _ = send(m, tea.WindowSizeMsg{Width: 100, Height: 40})
+	if got, _ := w.Load(rec.RunID); got.HoldPoint != "" {
+		t.Fatalf("the write was meant to fail, got hold %q", got.HoldPoint)
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, _ = send(m, tea.WindowSizeMsg{Width: 101, Height: 40})
+	if got, _ := w.Load(rec.RunID); got.HoldPoint != "package_review" {
+		t.Fatalf("the hold must be written once the record is writable again, got %q", got.HoldPoint)
 	}
 }

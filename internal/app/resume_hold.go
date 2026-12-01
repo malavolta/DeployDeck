@@ -34,7 +34,8 @@ type holdSnapshot struct {
 	packageXML, destructive string
 }
 
-// resumeState is a resume on its way to the screen it rebuilds.
+// resumeState is a resume on its way to the screen it rebuilds, and what the
+// rebuilt screen still owes.
 type resumeState struct {
 	// pending is the run whose checks are in flight.
 	pending string
@@ -45,6 +46,9 @@ type resumeState struct {
 	// toQueue: an automatic run that was held past the package review walks
 	// back to the queue by itself.
 	toQueue bool
+	// commentOwed: the rebuilt result screen held back the validation comment
+	// of its PR. The key that continues the run posts it.
+	commentOwed bool
 }
 
 // resumeReadyMsg ends the checks of a resume. report is the job's report when
@@ -90,6 +94,25 @@ func holdLabel(rec runs.Record) string {
 // cherry-pick, by the rule that predates hold points.
 func isHeldResumable(rec runs.Record) bool {
 	return rec.Mode == "" && rec.HoldPoint != "" && rec.HoldPoint != holdPointOf(StateCherryPickConflict)
+}
+
+// isBareCollision reports whether rec only records a branch collision: the
+// run created no branch, picked nothing and validated nothing. Such a record
+// is never the earlier run of its branch.
+func isBareCollision(rec runs.Record) bool {
+	return rec.HoldPoint == holdPointOf(StateBranchCollision) && rec.Phase == "" && rec.JobID == "" && rec.PRUrl == ""
+}
+
+// earlierRuns is records without the bare collision records, which a reuse
+// must not take for the run that built the branch.
+func earlierRuns(records []runs.Record) []runs.Record {
+	out := make([]runs.Record, 0, len(records))
+	for _, rec := range records {
+		if !isBareCollision(rec) {
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 // holdsCollision reports whether the model's run is the record of a branch
@@ -161,15 +184,21 @@ func (m Model) persistHold() Model {
 	if want == m.held {
 		return m
 	}
-	m.held = want
 	rec, err := m.deps.Runs.Load(m.runID)
-	if err != nil || snapshotOf(rec) == want {
+	if err != nil {
 		return m
 	}
-	rec.HoldPoint = want.point
-	rec.Pushed, rec.Reused, rec.EmptyOverride = want.pushed, want.reused, want.emptyOverride
-	rec.PackageXMLPath, rec.DestructiveChangesPath = want.packageXML, want.destructive
-	_ = m.deps.Runs.Save(rec)
+	if snapshotOf(rec) != want {
+		rec.HoldPoint = want.point
+		rec.Pushed, rec.Reused, rec.EmptyOverride = want.pushed, want.reused, want.emptyOverride
+		rec.PackageXMLPath, rec.DestructiveChangesPath = want.packageXML, want.destructive
+		if err := m.deps.Runs.Save(rec); err != nil {
+			return m
+		}
+	}
+	// Remembered only once the record says it: a write that failed is tried
+	// again on the next message.
+	m.held = want
 	return m
 }
 
@@ -215,6 +244,15 @@ func (m Model) recordCollision() Model {
 	if m.deps.Runs == nil || m.standaloneMode != "" || m.holdsCollision() {
 		return m
 	}
+	// A collision an earlier session quit on left its record: this one takes
+	// its place instead of adding another for the same branch.
+	if stored, err := m.deps.Runs.List(); err == nil {
+		for _, rec := range stored {
+			if isBareCollision(rec) && git.RenderBranchName(m.deps.Config.BranchFormat, rec.Ticket, rec.Target) == m.branchName {
+				_ = m.deps.Runs.Discard(rec.RunID)
+			}
+		}
+	}
 	base := m.plan.Ticket + "-to-" + m.plan.TargetBranch + "-" + m.now().Format("20060102150405")
 	id := base
 	for n := 2; ; n++ {
@@ -244,6 +282,17 @@ func (m Model) discardCollision() Model {
 	}
 	m.runID = ""
 	m.held = holdSnapshot{}
+	return m
+}
+
+// restoreHoldFields puts back on the model what the record of a resumed run
+// stores beyond its plan, so the next time the run rests its record keeps it.
+func (m Model) restoreHoldFields(rec runs.Record) Model {
+	m.reusing = rec.Reused
+	m.currentPushed = rec.Pushed
+	m.emptyConfirmed = rec.EmptyOverride
+	m.plan = git.RegisterDeltaArtifacts(m.plan, rec.PackageXMLPath, rec.DestructiveChangesPath)
+	m.held = snapshotOf(rec)
 	return m
 }
 
@@ -441,7 +490,26 @@ func checkoutHeldBranch(ctx context.Context, g *git.Service, dir, branch string,
 	if current == branch {
 		return nil
 	}
+	// git would carry uncommitted changes of tracked files onto the promotion
+	// branch, where the delta and the push would take them for the run's.
+	// "HEAD" against "--" is the working tree and the index against HEAD.
+	changed, err := g.ChangedFiles(ctx, dir, "HEAD", "--")
+	if err != nil {
+		return err
+	}
+	if len(changed) > 0 {
+		return fmt.Errorf("hay cambios sin confirmar en %d archivo(s) (%s); confírmalos o guárdalos con git stash antes de reanudar",
+			len(changed), strings.Join(firstN(changed, 3), ", "))
+	}
 	return g.Checkout(ctx, dir, branch)
+}
+
+// firstN is the first n items, with "..." after them when there are more.
+func firstN(items []string, n int) []string {
+	if len(items) <= n {
+		return items
+	}
+	return append(append([]string{}, items[:n]...), "...")
 }
 
 // onResumeReady lands the checks of a resume: a refusal stays on the history
@@ -469,7 +537,8 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 	m.runID = rec.RunID
 	m.held = snapshotOf(rec)
 	m.pilot = pilot{}
-	if rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto {
+	// pilotEligible: a re-promotion stays manual whatever its record says.
+	if rec.Auto && m.pilotEligible() && m.deps.Config.AutomationFor(rec.Target).Auto {
 		m.pilot = pilot{auto: true, paused: true, hold: holdResumed}
 	}
 	m.resume = resumeState{emptyOverride: rec.EmptyOverride}
@@ -486,7 +555,16 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 			return m.refuseResume(rec.RunID, fmt.Errorf("no se pudo leer el reporte del job %s", rec.JobID)), nil
 		}
 		// The report lands as a poll's would, on its result screen.
-		return m.armPolling().onReportDone(*report)
+		next, cmd := m.armPolling().onReportDone(*report)
+		landed, ok := next.(Model)
+		if !ok || !salesforce.IsTerminal(report.report.Status) {
+			return next, cmd
+		}
+		// A terminal report's only command is the validation comment of the
+		// PR. A resume reaches nothing outside: the comment waits for the key
+		// that continues the run (payOwedComment).
+		landed.resume.commentOwed = cmd != nil
+		return landed, nil
 	case resumeByPushConfirm:
 		return m.advanceToPush()
 	case resumeByPRData:
@@ -526,6 +604,15 @@ func (m Model) continueResume(msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	// start the validation by itself (onQueueDone).
 	m.resume.toQueue = true
 	return m, tea.Batch(cmd, next)
+}
+
+// payOwedComment returns the validation comment a resume held back, once.
+func (m Model) payOwedComment() (Model, tea.Cmd) {
+	if !m.resume.commentOwed {
+		return m, nil
+	}
+	m.resume.commentOwed = false
+	return m, m.maybeTriggerValidationCommentCmd(m.report.Status)
 }
 
 // engagePilot lets a paused automatic run advance again after a key that

@@ -256,6 +256,9 @@ func yesNo() []key.Binding {
 func typedConfirm() []key.Binding { return []key.Binding{bEnter("confirmar"), bEsc("cancelar")} }
 
 func (m Model) historyBindings() []key.Binding {
+	if m.resume.pending != "" {
+		return []key.Binding{on(keys.Interrupt, "ctrl+c", "interrumpe")}
+	}
 	rec, sel := m.selectedRun()
 	quick, _ := runs.QuickDeployEligible(rec, m.now())
 	return []key.Binding{hint(keys.Enter, "Enter", "reanudar", m.canResume()), hint(keys.Delete, "d", "detalle", len(m.runs) > 0),

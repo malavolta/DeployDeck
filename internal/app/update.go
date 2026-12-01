@@ -493,7 +493,7 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 		m.pickIndex = derivePickIndex(rec.PickTotal, m.repoState)
 		m.conflictIdx = 0
 		m.state = StateCherryPickConflict
-		return m, tea.Batch(m.repoStateCmd(), tickCmd())
+		return m.restoreHoldFields(rec), tea.Batch(m.repoStateCmd(), tickCmd())
 	case rec.JobID != "" && !salesforce.IsTerminal(rec.Status):
 		m.runID = rec.RunID
 		m.pilot = pilot{auto: rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto}
@@ -512,7 +512,7 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 		if rec.Mode != "validate" {
 			m.plan.PromotionBranch = git.RenderBranchName(m.deps.Config.BranchFormat, rec.Ticket, rec.Target)
 		}
-		m = m.armPolling()
+		m = m.restoreHoldFields(rec).armPolling()
 		return m, m.reportCmd()
 	case isHeldResumable(rec):
 		return m.resumeHeld(rec)
@@ -752,17 +752,24 @@ func (m Model) onReuseReady(msg reuseReadyMsg) (tea.Model, tea.Cmd) {
 		m.prExisting = false
 		m.pushPhase = pushConfirm
 		m.state = StatePushPreparation
+		if m.holdsCollision() {
+			// The record the collision created is this run's: nothing was
+			// left to pick, so its picks are done.
+			m.saveRunProgress(func(rec *runs.Record) {
+				rec.Phase = "done"
+				rec.Reused = true
+				rec.UpdatedAt = m.now()
+			})
+		}
 		return m, nil
 	}
 
 	now := m.now()
-	// The record the collision gave this run is not an earlier run of the
-	// branch: it is this one, waiting to know which record it continues.
+	// The record a collision creates is not an earlier run of the branch:
+	// this run's own waits to know which record it continues, and one left
+	// by a session that quit on its collision never built anything.
 	collided := m.holdsCollision()
-	earlier := m.runs
-	if collided {
-		earlier = withoutRun(m.runs, m.runID)
-	}
+	earlier := earlierRuns(m.runs)
 	if rec, ok := runs.FindRunForBranch(earlier, m.deps.Config.BranchFormat, m.branchName); ok {
 		rec.CommitSubjects = appendSubjects(rec, msg.remaining)
 		rec.Commits = append(rec.Commits, commitSHAs(msg.remaining)...)
@@ -1436,6 +1443,11 @@ func (m Model) onPrepDone(msg prepDoneMsg) (tea.Model, tea.Cmd) {
 		m.prURL = msg.prURL
 		m.prErr = nil
 		m.prExisting = true
+		if m.deps.Runs != nil && m.runID != "" && m.held.runID == m.runID {
+			// Delivered through the PR that was already open: the run's
+			// record carries it like one it created.
+			_ = m.deps.Runs.MarkPRCreated(m.runID, msg.prURL)
+		}
 		return m, nil
 	}
 	if m.reusing && msg.prURL != "" {

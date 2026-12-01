@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -236,13 +237,15 @@ func (w *Writer) Save(rec Record) error {
 	return writeJSON(filepath.Join(dir, "run.json"), rec)
 }
 
-// Discard deletes the record of a run that stopped before it validated
-// anything and was then abandoned (a cancelled branch collision), so it does
-// not stay in the history as a run that never was. A run with a job id is
-// refused: its record is the only trace of a Salesforce validation. runID is
-// a single directory name under the runs root, never a path.
+// Discard deletes the record of a run that stopped on a branch collision and
+// never went further (the collision was cancelled, or another record took the
+// run), so it does not stay in the history as a run that never was. Only that
+// bare record may go: one that carries a job id, a phase, a PR URL, a mode or
+// a status, or that has anything persisted next to its run.json (reports, a
+// validate or cancel response), is refused and left untouched. runID is a
+// single directory name under the runs root, never a path.
 func (w *Writer) Discard(runID string) error {
-	if runID == "" || runID == "." || runID == ".." || filepath.Base(runID) != runID {
+	if runID == "" || runID == "." || runID == ".." || filepath.Base(runID) != runID || strings.ContainsAny(runID, `/\`) {
 		return fmt.Errorf("runs: %q is not a run id", runID)
 	}
 	dir := w.runDir(runID)
@@ -250,8 +253,17 @@ func (w *Writer) Discard(runID string) error {
 	if err != nil {
 		return err
 	}
-	if rec.JobID != "" {
-		return fmt.Errorf("runs: run %s has a validation job and cannot be discarded", runID)
+	if rec.JobID != "" || rec.Phase != "" || rec.PRUrl != "" || rec.Mode != "" || rec.Status != "" {
+		return fmt.Errorf("runs: run %s went past its branch collision and cannot be discarded", runID)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("runs: reading run dir %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "run.json" {
+			return fmt.Errorf("runs: run %s has %s persisted and cannot be discarded", runID, entry.Name())
+		}
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("runs: removing run dir %s: %w", dir, err)
