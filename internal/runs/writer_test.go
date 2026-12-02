@@ -1100,3 +1100,269 @@ func TestRecord_Auto_RoundTripsAndIsOmittedWhenFalse(t *testing.T) {
 		}
 	}
 }
+
+// holdKeys are the JSON keys of the fields a held run adds to run.json.
+var holdKeys = []string{
+	"holdPoint", "sourceBranch", "commitSubjects", "reused", "pushed",
+	"emptyOverride", "packageXmlPath", "destructiveChangesPath", "originalBranch",
+}
+
+// TestRecord_HoldFields_RoundTripThroughSaveLoad: everything a held run
+// stores to be rebuilt survives Save/Load under its documented JSON key.
+func TestRecord_HoldFields_RoundTripThroughSaveLoad(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	want := runs.Record{
+		RunID:                  "run-held",
+		Ticket:                 "PROJ-1",
+		Target:                 "UAT",
+		Commits:                []string{"aaa", "bbb"},
+		HoldPoint:              "package_review",
+		SourceBranch:           "origin/feature/PROJ-1",
+		CommitSubjects:         []string{"PROJ-1 add A", "PROJ-1 add B"},
+		Reused:                 true,
+		Pushed:                 true,
+		EmptyOverride:          true,
+		PackageXMLPath:         "/repo/.deploydeck/delta/package/package.xml",
+		DestructiveChangesPath: "/repo/.deploydeck/delta/destructiveChanges/destructiveChanges.xml",
+		OriginalBranch:         "feature/PROJ-1",
+	}
+	mustSave(t, w, want)
+
+	got, err := w.Load("run-held")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.HoldPoint != want.HoldPoint || got.SourceBranch != want.SourceBranch ||
+		got.Reused != want.Reused || got.Pushed != want.Pushed || got.EmptyOverride != want.EmptyOverride ||
+		got.PackageXMLPath != want.PackageXMLPath || got.DestructiveChangesPath != want.DestructiveChangesPath ||
+		got.OriginalBranch != want.OriginalBranch ||
+		strings.Join(got.CommitSubjects, "|") != strings.Join(want.CommitSubjects, "|") {
+		t.Fatalf("hold fields did not round-trip:\n got %+v\nwant %+v", got, want)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(base, ".deploydeck", "runs", "run-held", "run.json"))
+	if err != nil {
+		t.Fatalf("reading run.json: %v", err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatalf("parsing run.json: %v", err)
+	}
+	for _, k := range holdKeys {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("run.json lacks the key %q\n%s", k, raw)
+		}
+	}
+}
+
+// TestRecord_HoldFields_OmittedWhenEmpty: a run that was never held writes
+// the same run.json as before these fields existed.
+func TestRecord_HoldFields_OmittedWhenEmpty(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	mustSave(t, w, runs.Record{RunID: "run-plain", Ticket: "PROJ-1", Target: "UAT", Phase: "done"})
+
+	raw, err := os.ReadFile(filepath.Join(base, ".deploydeck", "runs", "run-plain", "run.json"))
+	if err != nil {
+		t.Fatalf("reading run.json: %v", err)
+	}
+	for _, k := range holdKeys {
+		if strings.Contains(string(raw), `"`+k+`"`) {
+			t.Errorf("run.json carries %q for a run that was never held\n%s", k, raw)
+		}
+	}
+}
+
+// TestRecord_BackwardCompat_TodaysRunJSONLoadsWithoutHoldFields: a run.json
+// written before the hold fields existed loads with every known field intact
+// and every hold field at its zero value.
+func TestRecord_BackwardCompat_TodaysRunJSONLoadsWithoutHoldFields(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, ".deploydeck", "runs", "PROJ-1-to-UAT-20260701101400")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const today = `{
+  "schemaVersion": 1,
+  "runId": "PROJ-1-to-UAT-20260701101400",
+  "ticket": "PROJ-1",
+  "target": "UAT",
+  "alias": "UAT_SBX",
+  "jobId": "0Af000000000042EAA",
+  "status": "Succeeded",
+  "createdAt": "2026-07-01T10:14:00Z",
+  "updatedAt": "2026-07-01T10:20:00Z",
+  "commits": ["aaa", "bbb"],
+  "pickTotal": 2,
+  "phase": "validating",
+  "prUrl": "https://github.com/org/repo/pull/7",
+  "testLevel": "RunLocalTests",
+  "auto": true
+}`
+	if err := os.WriteFile(filepath.Join(dir, "run.json"), []byte(today), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := runs.NewWriter(base)
+	got, err := w.Load("PROJ-1-to-UAT-20260701101400")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got.Ticket != "PROJ-1" || got.Target != "UAT" || got.Alias != "UAT_SBX" || got.JobID != "0Af000000000042EAA" ||
+		got.Status != "Succeeded" || got.Phase != "validating" || got.PickTotal != 2 || len(got.Commits) != 2 ||
+		got.PRUrl != "https://github.com/org/repo/pull/7" || got.TestLevel != "RunLocalTests" || !got.Auto {
+		t.Fatalf("known fields changed on load: %+v", got)
+	}
+	if got.HoldPoint != "" || got.SourceBranch != "" || got.CommitSubjects != nil || got.Reused || got.Pushed ||
+		got.EmptyOverride || got.PackageXMLPath != "" || got.DestructiveChangesPath != "" || got.OriginalBranch != "" {
+		t.Fatalf("hold fields must be zero for a record written before them: %+v", got)
+	}
+	listed, err := w.List()
+	if err != nil || len(listed) != 1 || listed[0].RunID != got.RunID {
+		t.Fatalf("List must still return the record: %v (err %v)", listed, err)
+	}
+}
+
+// TestWriter_Discard_RemovesOnlyARunThatNeverValidated: a run that stopped on
+// a branch collision and was abandoned leaves no record; a run with a job id
+// is never discarded.
+func TestWriter_Discard_RemovesOnlyARunThatNeverValidated(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	mustSave(t, w, runs.Record{RunID: "collided", HoldPoint: "branch_collision"})
+	mustSave(t, w, runs.Record{RunID: "validated", JobID: "0Af1", Status: "Succeeded"})
+
+	if err := w.Discard("collided"); err != nil {
+		t.Fatalf("Discard: %v", err)
+	}
+	if _, err := w.Load("collided"); err == nil {
+		t.Fatal("the discarded run must be gone")
+	}
+	if err := w.Discard("validated"); err == nil {
+		t.Fatal("a run with a job id must not be discarded")
+	}
+	if _, err := w.Load("validated"); err != nil {
+		t.Fatalf("the refused run must be untouched: %v", err)
+	}
+	for _, id := range []string{"", "missing", "../collided", "a/b"} {
+		if err := w.Discard(id); err == nil {
+			t.Errorf("Discard(%q) must fail", id)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(base, ".deploydeck", "runs")); err != nil {
+		t.Fatalf("the runs directory must survive: %v", err)
+	}
+}
+
+// TestWriter_Discard_RejectsAnythingThatIsNotARunID: Discard only ever
+// removes one run directory of its own store, whatever it is handed.
+func TestWriter_Discard_RejectsAnythingThatIsNotARunID(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	root := filepath.Join(base, ".deploydeck", "runs")
+	other := filepath.Join(base, ".deploydeck", "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustSave(t, w, runs.Record{RunID: "a", Ticket: "T"})
+	for _, p := range []string{filepath.Join(other, "run.json"), filepath.Join(root, "run.json")} {
+		if err := os.WriteFile(p, []byte(`{"runId":"x"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, id := range []string{"", ".", "..", "../other", "a/../a", "a/", "/a", "./a", "a/.", "..\\other", "nope"} {
+		if err := w.Discard(id); err == nil {
+			t.Errorf("Discard(%q) must fail", id)
+		}
+	}
+	for _, p := range []string{filepath.Join(other, "run.json"), filepath.Join(root, "a", "run.json"), filepath.Join(root, "run.json")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed", p)
+		}
+	}
+}
+
+// TestWriter_Discard_RefusesARecordThatIsMoreThanACollision: only the bare
+// record of a branch collision may be discarded. Anything that says the run
+// went further (a job, a phase, a PR, a mode, a status, persisted reports or
+// any other file next to run.json) is refused and left untouched.
+func TestWriter_Discard_RefusesARecordThatIsMoreThanACollision(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	root := filepath.Join(base, ".deploydeck", "runs")
+
+	for id, rec := range map[string]runs.Record{
+		"job":      {RunID: "job", JobID: "J"},
+		"phase":    {RunID: "phase", Phase: "done", Commits: []string{"a"}, HoldPoint: "package_review"},
+		"conflict": {RunID: "conflict", Phase: "git-conflict", Commits: []string{"a"}},
+		"mode":     {RunID: "mode", Mode: "delta", ManifestPath: "p"},
+		"status":   {RunID: "status", Status: "Failed"},
+		"pr":       {RunID: "pr", PRUrl: "https://x/pull/1", CreatedAt: time.Now()},
+	} {
+		mustSave(t, w, rec)
+		before, _ := os.ReadFile(filepath.Join(root, id, "run.json"))
+		if err := w.Discard(id); err == nil {
+			t.Errorf("Discard(%s) must be refused", id)
+		}
+		if after, err := os.ReadFile(filepath.Join(root, id, "run.json")); err != nil || string(after) != string(before) {
+			t.Errorf("%s: a refused record must be left untouched (err %v)", id, err)
+		}
+	}
+
+	for _, companion := range []string{"report-001.json", "validate.json", "cancel.json"} {
+		id := "with-" + companion
+		mustSave(t, w, runs.Record{RunID: id, HoldPoint: "branch_collision"})
+		if err := os.WriteFile(filepath.Join(root, id, companion), []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Discard(id); err == nil {
+			t.Errorf("a record with %s must not be discarded", companion)
+		}
+		if _, err := os.Stat(filepath.Join(root, id, companion)); err != nil {
+			t.Errorf("%s was removed", companion)
+		}
+	}
+
+	mustSave(t, w, runs.Record{RunID: "bare", Ticket: "PROJ-1", Target: "UAT", Commits: []string{"a"}, HoldPoint: "branch_collision", CreatedAt: time.Now()})
+	if err := w.Discard("bare"); err != nil {
+		t.Fatalf("a bare collision record is discarded: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "bare")); !os.IsNotExist(err) {
+		t.Fatalf("the bare record must be gone (err %v)", err)
+	}
+}
+
+// TestRecord_Blocker_RoundTripsAndIsOmittedWhenEmpty: the blocker of a held
+// run is stored under "blocker"; a run without one writes no such key, and a
+// run.json written before the field existed loads with none.
+func TestRecord_Blocker_RoundTripsAndIsOmittedWhenEmpty(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	read := func(runID string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(base, ".deploydeck", "runs", runID, "run.json"))
+		if err != nil {
+			t.Fatalf("reading run.json: %v", err)
+		}
+		return string(raw)
+	}
+
+	mustSave(t, w, runs.Record{RunID: "run-blocked", Ticket: "PROJ-1", Target: "UAT", HoldPoint: "push_preparation", Blocker: "push_failed"})
+	got, err := w.Load("run-blocked")
+	if err != nil || got.Blocker != "push_failed" {
+		t.Fatalf("Load: blocker %q, err %v", got.Blocker, err)
+	}
+	if raw := read("run-blocked"); !strings.Contains(raw, `"blocker": "push_failed"`) {
+		t.Errorf("run.json lacks the blocker:\n%s", raw)
+	}
+
+	mustSave(t, w, runs.Record{RunID: "run-plain", Ticket: "PROJ-1", Target: "UAT", HoldPoint: "succeeded"})
+	if raw := read("run-plain"); strings.Contains(raw, `"blocker"`) {
+		t.Errorf("run.json carries a blocker for a run that has none:\n%s", raw)
+	}
+	if got, err := w.Load("run-plain"); err != nil || got.Blocker != "" {
+		t.Fatalf("Load: blocker %q, err %v", got.Blocker, err)
+	}
+}

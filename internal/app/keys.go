@@ -103,7 +103,13 @@ func (m Model) keySucceeded(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Push):
 		// Only offered when a promotion branch actually exists.
-		return m.advanceToPush()
+		next, cmd := m.advanceToPush()
+		if next.state != StatePushPreparation {
+			return next, cmd
+		}
+		// Continuing a resumed run posts the comment its resume held back.
+		next, owed := next.payOwedComment()
+		return next, tea.Batch(cmd, owed)
 	case key.Matches(msg, keys.Delete):
 		// Same promotion-branch gate as `p` (Finding 3): a promotion-less
 		// standalone validate has no branch to delete, so never fire the
@@ -132,7 +138,8 @@ func (m Model) keySucceeded(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.quickErr = nil
 		m.notice = ""
 		m.state = StateQuickDeploy
-		return m, nil
+		// The deploy gate reads the comment a resume held back.
+		return m.payOwedComment()
 	case key.Matches(msg, keys.Exit):
 		return m, m.quitCmd()
 	}
@@ -403,16 +410,19 @@ func (m Model) keyBranchCollision(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, keys.Retry):
 		m.notice = ""
-		return m, m.reuseBranchCmd()
+		// Deciding here is what continues a resumed automatic run.
+		return m.engagePilot(), m.reuseBranchCmd()
 	case key.Matches(msg, keys.Delete):
 		m.notice = ""
+		m = m.engagePilot()
 		m.state = StateBranchCreation
 		m, spin := m.startSpinner()
 		return m, tea.Batch(m.deleteAndRecreateBranchCmd(), spin)
 	case key.Matches(msg, keys.CancelEsc):
 		m.notice = ""
 		m.state = StatePlanPreview
-		return m, nil
+		// A cancelled collision never became a run.
+		return m.discardCollision(), nil
 	case key.Matches(msg, keys.Quit):
 		return m, m.quitCmd()
 	}
@@ -437,7 +447,11 @@ func (m Model) keyPushPreparation(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case pushConfirm:
 		switch {
 		case key.Matches(msg, keys.Push):
-			return m.advancePush()
+			next, cmd := m.advancePush()
+			// A run resumed straight onto this confirmation still owes the
+			// comment its result screen would have posted.
+			next, owed := next.payOwedComment()
+			return next, tea.Batch(cmd, owed)
 		case key.Matches(msg, keys.Esc):
 			// Nothing was pushed yet: back to the result screen.
 			m.state = StateSucceeded
@@ -1352,11 +1366,19 @@ func (m Model) keyValidationPolling(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // (mockup docs/MOCKUPS_TUI.md "Historial De Runs", footer line 386): `↑/↓`
 // (and k/j) move the selection, `d` opens the full-screen run detail, `Enter`
 // resumes the selected run when it is resumable (routing into
-// StateCherryPickConflict or StateValidationPolling) and is a no-op on a
+// StateCherryPickConflict or StateValidationPolling, or rebuilding the screen
+// a held run waits on) and is a no-op on a
 // terminal run (the detail stays shown), and `q`/`esc` declines the resume
 // offer, proceeding to the normal ticket-input flow (run-resume spec: "User
 // declines the resume offer").
 func (m Model) keyRunHistory(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.resume.pending != "" {
+		// The checks of a resume may be moving HEAD: leaving now would drop
+		// the run they prepare. Only ctrl+c is taken until they land.
+		return m, nil
+	}
+	// Like a notice, a refused resume is shown until the next key.
+	m.resume.err = nil
 	switch {
 	case key.Matches(msg, keys.Up):
 		if m.runsCursor > 0 {

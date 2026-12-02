@@ -81,7 +81,7 @@ func (m Model) aiActionable() bool {
 // canResume reports whether Enter acts on the selected history row.
 func (m Model) canResume() bool {
 	rec, ok := m.selectedRun()
-	return ok && isResumable(rec, m.repoState)
+	return ok && (isResumable(rec, m.repoState) || isHeldResumable(rec))
 }
 
 func (m Model) selectedRun() (runs.Record, bool) {
@@ -256,6 +256,9 @@ func yesNo() []key.Binding {
 func typedConfirm() []key.Binding { return []key.Binding{bEnter("confirmar"), bEsc("cancelar")} }
 
 func (m Model) historyBindings() []key.Binding {
+	if m.resume.pending != "" {
+		return []key.Binding{on(keys.Interrupt, "ctrl+c", "interrumpe")}
+	}
 	rec, sel := m.selectedRun()
 	quick, _ := runs.QuickDeployEligible(rec, m.now())
 	return []key.Binding{hint(keys.Enter, "Enter", "reanudar", m.canResume()), hint(keys.Delete, "d", "detalle", len(m.runs) > 0),

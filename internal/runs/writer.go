@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -109,6 +110,37 @@ type Record struct {
 	// run keeps advancing on its own. `omitempty`: a run.json written before
 	// it existed loads as a manual run. No SchemaVersion bump.
 	Auto bool `json:"auto,omitempty"`
+
+	// The fields below let a run be rebuilt on the screen where it stopped,
+	// from another process. All `omitempty`: a run.json written before them
+	// loads unchanged and is resumable only as it was. No SchemaVersion bump.
+	//
+	// HoldPoint names the screen the run waits on (the vocabulary of
+	// app.Outcome.Screen); empty while the run moves and once it ended.
+	HoldPoint string `json:"holdPoint,omitempty"`
+	// SourceBranch is the branch the commits were selected from.
+	SourceBranch string `json:"sourceBranch,omitempty"`
+	// CommitSubjects are the subjects of Commits, index by index.
+	CommitSubjects []string `json:"commitSubjects,omitempty"`
+	// Reused: the promotion branch already existed and was appended to.
+	Reused bool `json:"reused,omitempty"`
+	// Pushed: this run pushed the promotion branch.
+	Pushed bool `json:"pushed,omitempty"`
+	// EmptyOverride: the user accepted validating an empty package.
+	EmptyOverride bool `json:"emptyOverride,omitempty"`
+	// PackageXMLPath and DestructiveChangesPath are the generated delta.
+	PackageXMLPath         string `json:"packageXmlPath,omitempty"`
+	DestructiveChangesPath string `json:"destructiveChangesPath,omitempty"`
+	// OriginalBranch is the branch checked out when the run started.
+	OriginalBranch string `json:"originalBranch,omitempty"`
+	// BranchHead is the commit the promotion branch pointed at the last time
+	// the run came to rest. A branch that moved since is no longer what the
+	// run built and validated.
+	BranchHead string `json:"branchHead,omitempty"`
+	// Blocker is what held the run on its push or PR screen that a rebuild
+	// of the screen cannot find again: push_failed, pr_failed or
+	// not_validated (the run reused a complete branch and validated nothing).
+	Blocker string `json:"blocker,omitempty"`
 }
 
 // Writer persists run records under baseDir/.deploydeck/runs/. baseDir is
@@ -211,6 +243,40 @@ func (w *Writer) Save(rec Record) error {
 	}
 	rec.SchemaVersion = SchemaVersion1
 	return writeJSON(filepath.Join(dir, "run.json"), rec)
+}
+
+// Discard deletes the record of a run that stopped on a branch collision and
+// never went further (the collision was cancelled, or another record took the
+// run), so it does not stay in the history as a run that never was. Only that
+// bare record may go: one that carries a job id, a phase, a PR URL, a mode or
+// a status, or that has anything persisted next to its run.json (reports, a
+// validate or cancel response), is refused and left untouched. runID is a
+// single directory name under the runs root, never a path.
+func (w *Writer) Discard(runID string) error {
+	if runID == "" || runID == "." || runID == ".." || filepath.Base(runID) != runID || strings.ContainsAny(runID, `/\`) {
+		return fmt.Errorf("runs: %q is not a run id", runID)
+	}
+	dir := w.runDir(runID)
+	rec, err := w.readRecord(dir)
+	if err != nil {
+		return err
+	}
+	if rec.JobID != "" || rec.Phase != "" || rec.PRUrl != "" || rec.Mode != "" || rec.Status != "" {
+		return fmt.Errorf("runs: run %s went past its branch collision and cannot be discarded", runID)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("runs: reading run dir %s: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != "run.json" {
+			return fmt.Errorf("runs: run %s has %s persisted and cannot be discarded", runID, entry.Name())
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("runs: removing run dir %s: %w", dir, err)
+	}
+	return nil
 }
 
 // reportFilePattern matches this package's own report-<NNN>.json naming
