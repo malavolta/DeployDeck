@@ -12,7 +12,7 @@ The binary SHALL expose these commands. Each SHALL accept `--json`; without it t
 |---|---|---|
 | `deploydeck plan --ticket TICKET --target BRANCH [--source S] [--commits a,b]` | builds the promotion plan | none |
 | `deploydeck promote --ticket TICKET --target BRANCH [--source S] [--commits a,b] --yes` | runs the promotion up to the pull request | promotion branch, cherry-picks, delta files, check-only validation, push, pull request |
-| `deploydeck resume --run ID [--action ACTION] [--confirm-recreate]` | brings a held run back and takes one decision | those of the action |
+| `deploydeck resume --run ID [--action ACTION] [--confirm-recreate] [--allow-unvalidated]` | brings a held run back and takes one decision | those of the action |
 | `deploydeck delta --base BRANCH` | generates the standalone delta of `HEAD` against `origin/BRANCH` | manifests and a run record |
 | `deploydeck validate --manifest PATH --target BRANCH` | validates a manifest against the sandbox of `BRANCH` (check only) | a validation job and a run record |
 | `deploydeck runs list` | lists the local runs, newest first | none |
@@ -219,7 +219,7 @@ The allowed actions SHALL be exactly these, per screen:
 
 `requires` SHALL list `--confirm-recreate` on a branch collision and `--allow-unvalidated` on the push confirmation of a run with no successful validation, and SHALL be absent on every other screen.
 
-`resume` SHALL refuse, with an error outcome and no effect:
+`resume` SHALL refuse, with an error outcome and no outward effect (on a run whose validation is in flight, an action the result screen does not allow is refused after the job's result was read, and the record keeps that result):
 
 | Condition | Error |
 |---|---|

@@ -181,7 +181,7 @@ deploydeck resume --run PROJ-1-to-UAT-20261201205521 --action recreate --confirm
 deploydeck resume --run PROJ-1-to-UAT-20261201205521 --action abort --json   # aborted, código 3
 ```
 
-Sin `--confirm-recreate`, `recreate` falla con `action "recreate" deletes the branch deploy/PROJ-1-to-UAT and closes its PR: confirm it with --confirm-recreate`. `recreate` funciona también cuando el repositorio está en la rama que hay que borrar (donde lo deja un run detenido): antes de borrarla vuelve a la rama en la que empezó ese run.
+Sin `--confirm-recreate`, `recreate` falla con `action "recreate" deletes the branch deploy/PROJ-1-to-UAT and closes its PR: confirm it with --confirm-recreate`. `recreate` funciona también cuando el repositorio está en la rama que hay que borrar (donde lo deja un run detenido): antes de borrarla vuelve a la rama en la que empezó ese run. No funciona si el repositorio quedó en esa rama por otra vía (un run interrumpido antes de su primera parada, o un `git checkout` manual): falla con `cannot delete branch … used by worktree` sin cambiar nada; cambia de rama y repite el comando.
 
 Si `reuse` no encuentra nada nuevo que aplicar, el run pasa directo al push y se detiene sin haber validado nada:
 
@@ -338,7 +338,7 @@ Para quien configura el agente: `continue` no comprueba nada más que lo que com
 - **No edites ficheros ajenos al conflicto** mientras lo resuelves, ni dejes cambios sin confirmar entre comandos.
 - **No modifiques la rama de promoción entre una parada y su `resume`.** Si la rama ya no apunta al commit en el que el run la dejó, el `resume` se rechaza con `run <id> no longer matches branch <b>: the branch changed after this run stopped; start a new promotion`.
 - **Una interrupción no deshace nada.** Con SIGINT el comando termina con `error` que empieza por `interrupted:` y, si el run ya existía, termina con `(run <id>)`; lo ya hecho queda hecho. `runs show` dice dónde quedó. Si se cortó durante la validación, `resume --run <id>` espera el resultado y se detiene en él.
-- **`runs list --json`** encuentra los runs detenidos: son los que tienen `holdPoint`.
+- **`runs list --json`** encuentra los runs detenidos: son los que tienen `holdPoint`. Los runs con validación fallida o cancelada conservan `holdPoint` (`failed`, `canceled`) y no admiten ninguna acción, y un run interrumpido puede conservar el de su última parada; `resume --run <id>` sin `--action` dice qué admite cada uno.
 
 ## Límites conocidos
 
@@ -347,6 +347,11 @@ Para quien configura el agente: `continue` no comprueba nada más que lo que com
 - **Retomar un conflicto no compara la rama.** Es el único `resume` que no comprueba que la rama siga en el commit en el que el run la dejó. Lo que haya en ella se verifica y se valida antes de cualquier push.
 - **Una consulta de cola fallida solo ofrece `continue`**, que inicia la validación sin haber visto la cola. Para repetir la consulta: `resume --run ID` sin acción.
 - **Una espera agotada se informa como `validation_failed`** aunque el job pueda seguir corriendo en Salesforce. `resume --run ID` vuelve a esperarlo.
+
+- **Interrupción fuera de la validación.** Un run cortado antes de su primera parada no se puede reanudar (`is not held`). Uno cortado después de una parada vuelve a esa parada, y `continue` repite desde ahí lo que ya se había hecho: otra validación y, si ya se había publicado, otro push.
+- **Ambiente que pasó a manual.** `resume` sin `--action` sigue listando `allowedActions`, pero `resume --action` rechaza el run.
+- **El registro es de confianza.** Los controles (`--allow-unvalidated`, el head de la rama) se apoyan en `run.json`. Un agente no debe editar los archivos de `.deploydeck/runs`.
+- **Validación fallida.** Una rama cuya validación falló se puede publicar con tres decisiones explícitas: un segundo `promote --yes`, `reuse`, y `continue --allow-unvalidated`. No des `--allow-unvalidated` a un agente sin revisar el motivo de la parada.
 
 ## Referencia JSON
 
@@ -489,7 +494,7 @@ Si falla, imprime `{"error": "release status: <mensaje>"}` y sale con 1.
 | `blocking prerequisites: <chequeo>: <detalle>` | `deploydeck doctor --json` y arregla el chequeo |
 | `run <id> … is in flight; resume it with …` | Ya hay un run de ese ticket y destino a medias: `resume` |
 | `a cherry-pick is in progress in the repository; resume or abort its run first` | Hay un conflicto de otro run pendiente: `runs list --json` |
-| `run <id> is not held: there is nothing to resume` | El run terminó (entregado o abortado) |
+| `run <id> is not held: there is nothing to resume` | El run terminó (entregado o abortado), o se interrumpió antes de llegar a su primera parada; en ese caso vuelve a lanzar `promote` y decide sobre la colisión de rama |
 | `run <id> is a standalone <mode> run; it cannot be resumed` | Es un run de `delta` o de `validate`: no se retoma; ejecuta el comando otra vez |
 | `target "<B>" is manual (automation.mode); promote it from the TUI or set it to auto` | El destino es manual: `promote --yes` y `resume --action` no deciden sobre él |
 | `action "continue" pushes the branch <b>, which this run did not validate: confirm it with --allow-unvalidated` | El run no validó nada: repite con `--allow-unvalidated` si de verdad quieres pushear esa rama |
