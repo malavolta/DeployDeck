@@ -347,7 +347,6 @@ Para quien configura el agente: `continue` no comprueba nada más que lo que com
 - **Retomar un conflicto no compara la rama.** Es el único `resume` que no comprueba que la rama siga en el commit en el que el run la dejó. Lo que haya en ella se verifica y se valida antes de cualquier push.
 - **Una consulta de cola fallida solo ofrece `continue`**, que inicia la validación sin haber visto la cola. Para repetir la consulta: `resume --run ID` sin acción.
 - **Una espera agotada se informa como `validation_failed`** aunque el job pueda seguir corriendo en Salesforce. `resume --run ID` vuelve a esperarlo.
-
 - **Interrupción fuera de la validación.** Un run cortado antes de su primera parada no se puede reanudar (`is not held`). Uno cortado después de una parada vuelve a esa parada, y `continue` repite desde ahí lo que ya se había hecho: otra validación y, si ya se había publicado, otro push.
 - **Ambiente que pasó a manual.** `resume` sin `--action` sigue listando `allowedActions`, pero `resume --action` rechaza el run.
 - **El registro es de confianza.** Los controles (`--allow-unvalidated`, el head de la rama) se apoyan en `run.json`. Un agente no debe editar los archivos de `.deploydeck/runs`.
