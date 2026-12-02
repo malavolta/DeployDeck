@@ -316,7 +316,7 @@ allowed actions, and `resume` takes one decision.
 |---|---|---|
 | `deploydeck plan --ticket T --target B [--source S] [--commits a,b]` | builds the plan: commits, branch, org, warnings | none |
 | `deploydeck promote --ticket T --target B [--source S] [--commits a,b] --yes` | runs the promotion up to the PR | branch, CheckOnly validation, push, PR |
-| `deploydeck resume --run ID [--action continue\|abort\|reuse\|recreate\|override]` | resumes a held run with a decision | per action |
+| `deploydeck resume --run ID [--action continue\|abort\|reuse\|recreate\|override] [--confirm-recreate] [--allow-unvalidated]` | resumes a held run with a decision | per action |
 | `deploydeck delta --base B` | generates the delta package of `HEAD` against `origin/B` | local files |
 | `deploydeck validate --manifest P --target B` | validates a `package.xml` against the sandbox of `B` | CheckOnly validation |
 | `deploydeck runs list` / `deploydeck runs show ID` | runs and their detail | none |
@@ -333,7 +333,7 @@ deploydeck resume  --run PROJ-1-to-UAT-20261201205339 --action continue --json
 | `status` | Exit | Meaning |
 |---|---|---|
 | `planned`, `delivered` | 0 | the plan was built; the PR exists |
-| `held` | 2 | the run waits: read `holdReason` and `allowedActions` |
+| `held` | 2 | the run waits: read `holdReason`, `allowedActions` and `requires` |
 | `validation_failed`, `canceled`, `aborted` | 3 | the run ended without a delivery |
 | `delivered_without_pr` | 4 | the branch is pushed; `gh` is not authenticated, so there is no PR |
 | `error` | 1 | the command failed; `error` says why |
@@ -342,9 +342,19 @@ deploydeck resume  --run PROJ-1-to-UAT-20261201205339 --action continue --json
   and the PR. Without it `promote` only prints the plan.
 - **No deploy.** Quick deploy and the typed confirmations (`DESPLEGAR`,
   `CANCELAR`, `BORRAR`) have no command and no action.
-- **`promote` refuses a target whose `automation.mode` is `manual`.**
+- **A target whose `automation.mode` is `manual` is not for agents.**
+  `promote --yes` refuses it, and so does `resume --action` for a held run
+  whose target became manual; `resume` without `--action` still prints it.
 - **`recreate`** deletes the existing promotion branch and closes its PR: it
   also needs `--confirm-recreate`.
+- **Pushing a branch the run did not validate** (a reused branch that already
+  had every commit) is `continue` with `--allow-unvalidated`. A held outcome
+  names the flag an allowed action needs in `requires`.
+- **`resume` without `--action` decides nothing.** It prints the run and its
+  allowed actions. For a run cut off while its validation was running it waits
+  for the result and stops there; the push still needs `--action continue`.
+- **Standalone runs are not resumed.** `resume` refuses the run of a `delta`
+  or a `validate`.
 - **Conflicts are resolved in the repository**: edit the files in
   `conflictedFiles`, `git add` them, then `resume --action continue`.
 - **One command at a time per repository** (`.deploydeck/lock`). While a run is

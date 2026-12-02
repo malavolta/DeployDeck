@@ -93,6 +93,7 @@ The choices the TUI asks for before the plan preview SHALL be flags. Without `--
 | `screen` | the stable name of the state the model stopped on |
 | `holdReason` | why a held run waits |
 | `allowedActions` | the actions `resume` accepts on this screen |
+| `requires` | the flags of `resume` without which an allowed action is refused: `["--confirm-recreate"]` on a branch collision, `["--allow-unvalidated"]` on the push confirmation of a run with no successful validation; absent everywhere else |
 | `conflictedFiles` | the unmerged paths of a cherry-pick conflict |
 | `runId`, `jobId` | the run and its validation job |
 | `prUrl`, `compareUrl` | the pull request, and the compare URL of the pushed branch |
@@ -104,7 +105,7 @@ The choices the TUI asks for before the plan preview SHALL be flags. Without `--
 | `package` | delta only: `types` and `destructiveTypes` (`name`, `members`), `sensitiveTypes`, `outsideSourceDirs`, `empty` |
 | `validation` | validate only: `status`, `summary`, `hint`, the six counters, `componentFailures`, `testFailures`, `coverageWarnings`, `errorMessage`, `errorStatusCode`, `canceledBy`, `timedOut` |
 
-The step labels SHALL be those of the timeline: `rama de promoción`, `cherry-picks`, `verificación`, `delta`, `package`, `cola de deploys`, `validación`, `push`, `PR`. A standalone outcome SHALL carry no `steps`, `holdReason` or `allowedActions`.
+The step labels SHALL be those of the timeline: `rama de promoción`, `cherry-picks`, `verificación`, `delta`, `package`, `cola de deploys`, `validación`, `push`, `PR`. A standalone outcome SHALL carry no `steps`, `holdReason`, `allowedActions` or `requires`.
 
 Without `--json` the human form SHALL go to standard output; an error outcome SHALL instead be printed to standard error as `<command>: <error>`.
 
@@ -154,12 +155,17 @@ The process exit status SHALL follow the outcome status: 0 for `planned` and `de
 
 ### Requirement: Never Interactive
 
-An agent command SHALL NOT read standard input and SHALL NOT wait for a key. Where the TUI would wait for a decision the command SHALL exit with the held outcome. A flag error reported by the flag parser SHALL be printed as the command's JSON failure document when `--json` is on the command line (before a `--` terminator): an error outcome for `plan`, `promote`, `resume`, `delta` and `validate`, and `{"error": "<message>"}` for the other commands.
+An agent command SHALL NOT read standard input and SHALL NOT wait for a key. Where the TUI would wait for a decision the command SHALL exit with the held outcome. A flag error reported by the flag parser, and an error of a command's positional-argument check, SHALL be printed as the command's JSON failure document when `--json` is on the command line (before a `--` terminator): an error outcome for `plan`, `promote`, `resume`, `delta` and `validate`, and `{"error": "<message>"}` for the other commands. Without `--json` both SHALL be reported as before.
 
 #### Scenario: Unknown flag with --json
 - GIVEN `deploydeck plan --bogus --json`
 - WHEN it runs
 - THEN standard output is one error outcome with `status: "error"` and `error: "unknown flag: --bogus"`, and the exit status is 1
+
+#### Scenario: Argument error with --json
+- GIVEN `deploydeck plan extra --json`, `deploydeck runs show --json` or `deploydeck release status A B --json`
+- WHEN it runs
+- THEN standard output is one JSON document with the error (`unknown command "extra" for "deploydeck plan"`, `accepts 1 arg(s), received 0`, `accepts at most 1 arg(s), received 2`), standard error is empty and the exit status is 1
 
 ### Requirement: Promote Consent And Refusals
 
@@ -188,6 +194,8 @@ An agent command SHALL NOT read standard input and SHALL NOT wait for a key. Whe
 
 A run that stops where the TUI waits for a person SHALL end the command with `status: "held"`, the reason, the allowed actions and the run id. `resume --run ID` SHALL rebuild the run on the screen it waits on (see the `run-resume` delta) and, with `--action`, apply that action through the screen's own key handler and drive the model until it waits again. An action SHALL press only keys of the screen it is applied to. Without `--action`, `resume` SHALL decide nothing and print the run's outcome.
 
+A run whose validation job has not finished (the command that started it was cut off) SHALL be resumed by re-attaching to the job. `resume` SHALL leave the pilot of such a run paused, as on every rebuilt screen: without `--action` it SHALL only wait for the validation result and stop on the result screen, with no push, no pull request and no validation comment; with `--action` the action SHALL be applied to that result screen.
+
 The allowed actions SHALL be exactly these, per screen:
 
 | `screen` | Stops there when | `allowedActions` | Key pressed |
@@ -201,13 +209,15 @@ The allowed actions SHALL be exactly these, per screen:
 | `queue_review` | the queue query failed, a configured stop or a resumed run | `continue` | `enter` |
 | `validation_start` | the validation could not start | none | — |
 | `succeeded` | the validation did not end in `Succeeded`, a configured stop or a resumed run | `continue` | `p` |
-| `push_preparation`, push not done | the push failed, or the run validated nothing | `continue` | `p` |
+| `push_preparation`, push not done | the push failed, or the run validated nothing (`continue` then also needs `--allow-unvalidated`) | `continue` | `p` |
 | `push_preparation`, pushed, no pull request, `gh` authenticated | the creation failed, a configured stop or a resumed run | `continue` | `g`, then the confirmation |
 | `failed`, `canceled`, `aborted` | the run ended | none | — |
 
 `continue` on the pull request confirmation SHALL answer the title question with the configured policy: the suggested title only under `automation.prTitle: ai`.
 
-`holdReason` SHALL be the pilot's reason when the pilot paused on the screen, else the screen's own blocker: `la rama de promoción ya existe`, `el cherry-pick tiene conflictos`, `la generación del delta falló`, `la validación no pudo iniciarse`; else the checkpoint's blocker; else `el flujo espera una confirmación`. A resumed automatic run with no blocker on its screen SHALL report `run reanudado: confirma para continuar`.
+`holdReason` SHALL be the pilot's reason when the pilot paused on the screen, else the screen's own blocker: `la rama de promoción ya existe`, `el cherry-pick tiene conflictos`, `la generación del delta falló`, `la validación no pudo iniciarse`; else the checkpoint's blocker; else `el flujo espera una confirmación`. A resumed automatic run with no blocker on its screen SHALL report `run reanudado: confirma para continuar`. When the rebuilt screen has a blocker of its own, that blocker SHALL be the reason instead: a failed queue query, an empty package and a run with no successful validation are found again by the rebuild; a failed push (`el push falló`) and a failed pull request creation (`la creación del PR falló`) are read from the record (`run-persistence`, `blocker`).
+
+`requires` SHALL list `--confirm-recreate` on a branch collision and `--allow-unvalidated` on the push confirmation of a run with no successful validation, and SHALL be absent on every other screen.
 
 `resume` SHALL refuse, with an error outcome and no effect:
 
@@ -216,9 +226,12 @@ The allowed actions SHALL be exactly these, per screen:
 | `--run` is missing | `required flag --run not set` |
 | The action is not one of the five | `unknown action "<A>"; actions: continue, abort, reuse, recreate, override` |
 | The run does not exist | `run <id> not found: <cause>` |
+| The run is a standalone delta or validation, whatever its job is doing | `run <id> is a standalone <mode> run; it cannot be resumed` |
 | The run is neither held nor in flight | `run <id> is not held: there is nothing to resume` |
+| An action is given and the run's target now resolves to manual | `target "<B>" is manual (automation.mode); promote it from the TUI or set it to auto` |
 | The screen does not offer the action | `action "<A>" is not allowed on the <screen> screen; allowed actions: <list>` |
 | The screen offers no action | `action "<A>" is not allowed: the <screen> screen accepts no action` |
+| `continue` on a push with no successful validation, without `--allow-unvalidated` | `action "continue" pushes the branch <branch>, which this run did not validate: confirm it with --allow-unvalidated` |
 | The screen's key refused | `action "<A>" was refused: <the screen's notice>` |
 
 After `resume --action abort` on a branch collision the outcome SHALL have `status: "aborted"`; the collision record SHALL be discarded and the branch and its pull request SHALL stay untouched.
@@ -243,6 +256,37 @@ After `resume --action abort` on a branch collision the outcome SHALL have `stat
 - WHEN `resume --run ID --action continue` runs
 - THEN the action is applied to the queue review and the validation starts
 
+#### Scenario: An interrupted validation waits for a decision
+- GIVEN a `promote --yes` that was interrupted while its validation was running
+- WHEN `resume --run ID` runs and the job ends in `Succeeded`
+- THEN the outcome is `held` on `succeeded` with `allowedActions: ["continue"]`, and nothing was pushed
+- AND WHEN `resume --run ID --action continue` runs
+- THEN the run is delivered
+
+#### Scenario: The hold reason survives the resume
+- GIVEN a run held on `push_preparation` because the push failed
+- WHEN `resume --run ID` runs
+- THEN `holdReason` is `el push falló`
+
+#### Scenario: An unvalidated push needs its flag
+- GIVEN a run that reused a branch with nothing new to apply, held on `push_preparation` with `requires: ["--allow-unvalidated"]`
+- WHEN `resume --run ID --action continue` runs
+- THEN it fails with `action "continue" pushes the branch deploy/PROJ-1-to-UAT, which this run did not validate: confirm it with --allow-unvalidated` and nothing is pushed
+- AND WHEN it runs again with `--allow-unvalidated`
+- THEN the branch is pushed
+
+#### Scenario: A target that became manual takes no action
+- GIVEN a held run whose target now resolves to manual
+- WHEN `resume --run ID --action continue` runs
+- THEN it fails with the manual-target error and the run and the repository are unchanged
+- AND WHEN `resume --run ID` runs
+- THEN the run's outcome is printed
+
+#### Scenario: A standalone run is not resumed
+- GIVEN the run of a `delta` or of a `validate`
+- WHEN `resume --run ID` runs, with or without `--action`
+- THEN it fails with `run <id> is a standalone <mode> run; it cannot be resumed`, exit status 1
+
 ### Requirement: Conflict Resolution By The Agent
 
 On a cherry-pick conflict the command SHALL exit held with `conflictedFiles`, leaving the cherry-pick in progress on the promotion branch. The agent resolves the files in the repository and stages them. `resume --action continue` SHALL be refused, by the rule that enables the TUI's continue key, while a file is unmerged or carries conflict markers, with `action "continue" was refused: continuar está deshabilitado: resuelve todos los conflictos primero`. Once accepted, the run SHALL go on as an automatic run does after a conflict: to the next conflict, to the next hold or to the pull request. `resume --action abort` SHALL abort the cherry-pick and mark the run aborted; the promotion branch SHALL be left in place.
@@ -259,7 +303,7 @@ On a cherry-pick conflict the command SHALL exit held with `conflictedFiles`, le
 
 ### Requirement: Recreate Needs Its Own Flag
 
-`resume --action recreate` deletes the existing promotion branch, locally and on origin, which closes its pull request. It SHALL be refused without `--confirm-recreate`, with `action "recreate" deletes the branch <branch> and closes its PR: confirm it with --confirm-recreate` and no effect.
+`resume --action recreate` deletes the existing promotion branch, locally and on origin, which closes its pull request. It SHALL be refused without `--confirm-recreate`, with `action "recreate" deletes the branch <branch> and closes its PR: confirm it with --confirm-recreate` and no effect. A branch collision's outcome SHALL name the flag in `requires`. When the repository is on the branch to delete, where a held run leaves it, recreate SHALL first check out the branch the run started on (see `promotion-branch`).
 
 #### Scenario: recreate without the flag
 - GIVEN a run held on a branch collision for `deploy/PROJ-1-to-UAT`

@@ -488,13 +488,18 @@ func (m Model) resumeInto(rec runs.Record) (tea.Model, tea.Cmd) {
 		// post-pick verification over the selection (verifyCmd short-circuits to a
 		// no-op on an empty set) — never zeroing progress or silently skipping the
 		// HU-006 safety check on a continued/completed resume.
-		m.plan.SelectedCommits = rehydrateSelectedCommits(rec.Commits)
+		m.plan.SelectedCommits = rehydrateCommits(rec.Commits, rec.CommitSubjects)
 		m.pickTotal = rec.PickTotal
 		m.pickIndex = derivePickIndex(rec.PickTotal, m.repoState)
 		m.conflictIdx = 0
 		m.state = StateCherryPickConflict
 		return m.restoreHoldFields(rec), tea.Batch(m.repoStateCmd(), tickCmd())
 	case rec.JobID != "" && !salesforce.IsTerminal(rec.Status):
+		// The job validates the branch as it was when it was launched.
+		if err := m.jobBranchMoved(rec); err != nil {
+			return m.refuseResume(rec.RunID, err), nil
+		}
+		m.resume = resumeState{}
 		m.runID = rec.RunID
 		m.pilot = pilot{auto: rec.Auto && m.deps.Config.AutomationFor(rec.Target).Auto}
 		m.jobID = rec.JobID
@@ -752,15 +757,38 @@ func (m Model) onReuseReady(msg reuseReadyMsg) (tea.Model, tea.Cmd) {
 		m.prExisting = false
 		m.pushPhase = pushConfirm
 		m.state = StatePushPreparation
-		if m.holdsCollision() {
-			// The record the collision created is this run's: nothing was
-			// left to pick, so its picks are done.
+		if !m.holdsCollision() {
+			return m, nil
+		}
+		if earlier, ok := runs.FindRunForBranch(earlierRuns(m.runs), m.deps.Config.BranchFormat, m.branchName); ok {
+			// The branch is that run's. It goes on from here, so the branch
+			// has one run and is delivered once.
+			start := m.runStartBranch()
+			m = m.discardCollision()
+			m.runID = earlier.RunID
 			m.saveRunProgress(func(rec *runs.Record) {
-				rec.Phase = "done"
+				if rec.Phase != "validating" {
+					rec.Phase = "done"
+				}
+				rec.Auto = m.pilot.auto
+				rec.HoldPoint, rec.BranchHead, rec.Blocker = "", "", ""
 				rec.Reused = true
+				rec.SourceBranch = m.source.Name
+				if rec.OriginalBranch == "" {
+					rec.OriginalBranch = start
+				}
 				rec.UpdatedAt = m.now()
 			})
+			m.held = holdSnapshot{}
+			return m, nil
 		}
+		// With no earlier run the record the collision created is this
+		// run's: nothing was left to pick, so its picks are done.
+		m.saveRunProgress(func(rec *runs.Record) {
+			rec.Phase = "done"
+			rec.Reused = true
+			rec.UpdatedAt = m.now()
+		})
 		return m, nil
 	}
 
@@ -1274,7 +1302,7 @@ func (m Model) onReportDone(msg reportDoneMsg) (tea.Model, tea.Cmd) {
 	// saved"). Preserve the last known status so an errored, status-less poll
 	// never clobbers run.json's status. Best-effort: a write hiccup must not
 	// sink the live poll; the job keeps running and the next poll re-persists.
-	if m.deps.Runs != nil && m.runID != "" && msg.report.Raw != "" {
+	if !msg.stored && m.deps.Runs != nil && m.runID != "" && msg.report.Raw != "" {
 		status := msg.report.Status
 		if status == "" {
 			status = m.report.Status
@@ -1316,6 +1344,11 @@ func (m Model) onReportDone(msg reportDoneMsg) (tea.Model, tea.Cmd) {
 		// a toggled-off condition, or a non-successful terminal state
 		// (Failed/Canceled) never triggers it.
 		if cmd := m.maybeTriggerValidationCommentCmd(msg.report.Status); cmd != nil {
+			if m.resume.silent {
+				// payOwedComment posts it with the key that continues.
+				m.resume.silent, m.resume.commentOwed = false, true
+				return m, nil
+			}
 			return m, cmd
 		}
 		return m, nil

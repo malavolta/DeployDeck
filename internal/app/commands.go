@@ -208,6 +208,8 @@ type validateDoneMsg struct {
 type reportDoneMsg struct {
 	report salesforce.DeployReport
 	err    error
+	// stored: the run already keeps this report (a resume read it again).
+	stored bool
 }
 
 // pollTickMsg drives the HU-011 ValidationPolling cadence. It is distinct from
@@ -770,8 +772,16 @@ func (m Model) deleteAndRecreateBranchCmd() tea.Cmd {
 	dir := m.deps.GitRoot
 	target := m.plan.TargetBranch
 	name := m.branchName
+	leave := m.startBranch()
 	ctx := m.ctx()
 	return func() tea.Msg {
+		// git does not delete the branch that is checked out, and a held run
+		// leaves the repository on its own: back to where the run started.
+		if current, err := g.CurrentBranch(ctx, dir); err == nil && current == name && leave != "" && leave != name {
+			if err := g.Checkout(ctx, dir, leave); err != nil {
+				return branchCreatedMsg{err: err}
+			}
+		}
 		if err := deleteExistingDeployBranch(ctx, g, dir, name); err != nil {
 			return branchCreatedMsg{err: err}
 		}
@@ -1013,8 +1023,17 @@ func (m Model) validateCmd() tea.Cmd {
 	dir := m.deps.ProjectDir
 	plan := m.plan
 	runID := m.runID
+	g, gitRoot := m.deps.Git, m.deps.GitRoot
 	ctx := m.ctx()
 	return func() tea.Msg {
+		// What the job validates is the branch as it is now: a run resumed by
+		// its job must still find it there.
+		head := ""
+		if g != nil && plan.PromotionBranch != "" {
+			if h, ok, herr := g.BranchHead(ctx, gitRoot, plan.PromotionBranch); herr == nil && ok {
+				head = h
+			}
+		}
 		result, err := sf.ValidateDeploy(ctx, salesforce.ValidateRequest{
 			Dir:                 dir,
 			ManifestPath:        plan.PackageXMLPath,
@@ -1069,6 +1088,9 @@ func (m Model) validateCmd() tea.Cmd {
 			rec.JobID = result.JobID
 			rec.Status = "Queued"
 			rec.Phase = "validating"
+			if plan.PromotionBranch != "" {
+				rec.BranchHead = head
+			}
 			rec.UpdatedAt = now
 			if serr := writer.Save(rec); serr != nil {
 				return validateDoneMsg{result: result, runID: runID, err: serr}

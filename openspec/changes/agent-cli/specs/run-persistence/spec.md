@@ -18,9 +18,10 @@ The `Record` SHALL grow additively, with NO `SchemaVersion` bump and every field
 | `EmptyOverride` | `emptyOverride` | the user accepted validating an empty package |
 | `PackageXMLPath`, `DestructiveChangesPath` | `packageXmlPath`, `destructiveChangesPath` | the generated delta |
 | `OriginalBranch` | `originalBranch` | the branch checked out when the run started |
-| `BranchHead` | `branchHead` | the commit the promotion branch pointed at the last time the run came to rest |
+| `BranchHead` | `branchHead` | the commit the promotion branch pointed at the last time the run came to rest, or when its validation was launched |
+| `Blocker` | `blocker` | what held the run on its push or pull request screen that a rebuild cannot find again: `push_failed`, `pr_failed`, or `not_validated` (a reuse with nothing new validated nothing) |
 
-The hold state SHALL be written each time a promotion run comes to rest on a screen that waits for the user: `branch_collision`, `cherry_pick_conflict`, `pick_verification`, `delta_generation` (only after a failed generation), `package_review`, `queue_review`, `validation_start` (only after a failed launch), `succeeded`, `failed` (not after a poll timeout, whose job is still running), `canceled` (only when Salesforce reports the job canceled) and `push_preparation` (while no pull request exists). `HoldPoint` and `BranchHead` SHALL be cleared when the run ends: the pull request exists, the cherry-pick was aborted, or the user confirmed the cancellation of the validation. The record SHALL be rewritten only when what it says would change, and a write that failed SHALL be tried again on the next message. A standalone run SHALL record no hold state.
+The hold state SHALL be written each time a promotion run comes to rest on a screen that waits for the user: `branch_collision`, `cherry_pick_conflict`, `pick_verification`, `delta_generation` (only after a failed generation), `package_review`, `queue_review`, `validation_start` (only after a failed launch), `succeeded`, `failed` (not after a poll timeout, whose job is still running), `canceled` (only when Salesforce reports the job canceled) and `push_preparation` (while no pull request exists). When a validation is launched for a promotion run, `BranchHead` SHALL be written with the job id. `Blocker` SHALL be written with the hold state and SHALL follow the screen: it is cleared when the retried push or pull request creation succeeds. `HoldPoint`, `BranchHead` and `Blocker` SHALL be cleared when the run ends: the pull request exists, the cherry-pick was aborted, or the user confirmed the cancellation of the validation. The record SHALL be rewritten only when what it says would change, and a write that failed SHALL be tried again on the next message. A standalone run SHALL record no hold state.
 
 A run started while `HEAD` is on the promotion branch of a held run SHALL record that run's `OriginalBranch` as its own.
 
@@ -43,7 +44,7 @@ A run started while `HEAD` is on the promotion branch of a held run SHALL record
 
 ### Requirement: Collision Record And Discard
 
-A promotion that stops on a branch collision SHALL get a run record with `holdPoint: "branch_collision"`, no phase, and the head of the branch it collided with, so the collision can be resumed. A collision record left by an earlier session for the same branch SHALL be replaced, not added to. The record SHALL become the run's own when the branch is recreated, when it is reused and no prior run of the branch exists, or when it is reused with nothing new to apply (it then gets phase `done`). It SHALL be discarded when the collision is cancelled, or when a reuse hands the run to the prior run's record (see "Incremental Append Mutates The Same Run Record In Place").
+A promotion that stops on a branch collision SHALL get a run record with `holdPoint: "branch_collision"`, no phase, and the head of the branch it collided with, so the collision can be resumed. A collision record left by an earlier session for the same branch SHALL be replaced, not added to. The record SHALL become the run's own when the branch is recreated, or when it is reused and no prior run of the branch exists (with nothing new to apply it then gets phase `done`). It SHALL be discarded when the collision is cancelled, or when a reuse, with or without new commits, hands the run to the prior run's record (see "Incremental Append Mutates The Same Run Record In Place").
 
 `Writer.Discard(runID)` SHALL delete the record of a run that never went past its collision and SHALL refuse, leaving it untouched, any record that has a job id, a phase, a pull request URL, a mode or a status, or any file next to `run.json`.
 
@@ -66,7 +67,7 @@ A promotion that stops on a branch collision SHALL get a run record with `holdPo
 
 ### Requirement: Incremental Append Mutates The Same Run Record In Place
 
-When commits are appended to an existing promotion branch via reuse-on-collision, the system SHALL locate the prior run record for that branch and SHALL mutate it in place — extending `Commits` and `CommitSubjects`, bumping `PickTotal` and `UpdatedAt` — rather than creating a new run record. `CreatedAt` and the run's identity (`RunID`) SHALL be preserved unchanged, and `SourceRunID` SHALL NOT be set by this mutation. A record that only records a branch collision (no phase, no job id, no pull request URL) SHALL NOT be taken for the prior run of its branch. When a prior run exists, the collision record of the reusing run SHALL be discarded and the prior record SHALL become the run's record: its `HoldPoint` and `BranchHead` SHALL be cleared, `Reused` set, and its `OriginalBranch` kept when it has one.
+When commits are appended to an existing promotion branch via reuse-on-collision, the system SHALL locate the prior run record for that branch and SHALL mutate it in place — extending `Commits` and `CommitSubjects`, bumping `PickTotal` and `UpdatedAt` — rather than creating a new run record. `CreatedAt` and the run's identity (`RunID`) SHALL be preserved unchanged, and `SourceRunID` SHALL NOT be set by this mutation. A record that only records a branch collision (no phase, no job id, no pull request URL) SHALL NOT be taken for the prior run of its branch. When a prior run exists, the collision record of the reusing run SHALL be discarded and the prior record SHALL become the run's record: its `HoldPoint` and `BranchHead` SHALL be cleared, `Reused` set, and its `OriginalBranch` kept when it has one. This SHALL also hold for a reuse with nothing new to apply: the prior record then keeps its `Commits`, rests on the push confirmation with `blocker: "not_validated"` (its earlier job is not this reuse's validation), and is the one record the delivery is written to, so the branch cannot be delivered twice.
 (Previously: any record of the branch could be taken for the prior run, and the record carried no hold state.)
 
 #### Scenario: Reuse appends to the existing run record
@@ -93,6 +94,13 @@ When commits are appended to an existing promotion branch via reuse-on-collision
 - GIVEN the only other record of the branch is a collision record left by a session that quit
 - WHEN the branch is reused
 - THEN that record is not extended and no commit is duplicated
+
+#### Scenario: A reuse with nothing new extends the prior run
+- GIVEN a run held on a collision and a prior run of the same branch held on `succeeded`
+- WHEN the collision is answered with reuse and every commit is already on the branch
+- THEN the collision record is discarded and the prior record is held on `push_preparation` with `blocker: "not_validated"`
+- AND WHEN the push and the pull request are done
+- THEN the prior record carries the pull request URL and is no longer held
 
 #### Scenario: The prior run takes over a reuse that came from a collision
 - GIVEN a run held on a collision and a prior run of the same branch whose record has `originalBranch: "main"`

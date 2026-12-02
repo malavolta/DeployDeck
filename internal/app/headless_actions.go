@@ -26,12 +26,29 @@ func (m Model) ConfirmPlan() (Model, tea.Cmd, error) {
 	return next, cmd, nil
 }
 
-// ApplyAction takes the decision action on the screen the run waits on. The
-// caller runs cmd until the model waits again. A decision the screen does not
-// offer, or one the screen refuses (continuing over unresolved conflicts), is
-// an error and leaves the model as it was. Recreating the branch deletes it
-// and closes its PR, so it also needs confirmRecreate.
+// Consent is what the caller confirmed besides the action itself. Each field
+// is a flag of `resume`, named by Outcome.Requires where it is needed.
+type Consent struct {
+	// Recreate: the existing branch may be deleted and its PR closed.
+	Recreate bool
+	// Unvalidated: a branch this run did not validate may be pushed.
+	Unvalidated bool
+}
+
+// ApplyAction is ApplyActionWith for a caller that can only confirm a
+// recreate.
 func (m Model) ApplyAction(action string, confirmRecreate bool) (Model, tea.Cmd, error) {
+	return m.ApplyActionWith(action, Consent{Recreate: confirmRecreate})
+}
+
+// ApplyActionWith takes the decision action on the screen the run waits on.
+// The caller runs cmd until the model waits again. A decision the screen does
+// not offer, or one the screen refuses (continuing over unresolved
+// conflicts), is an error and leaves the model as it was. So is one whose
+// consent is missing: recreating the branch deletes it and closes its PR, and
+// pushing after a reuse with nothing new sends a branch this run did not
+// validate.
+func (m Model) ApplyActionWith(action string, consent Consent) (Model, tea.Cmd, error) {
 	if !m.Waiting() {
 		return m, nil, errNotWaiting
 	}
@@ -43,9 +60,13 @@ func (m Model) ApplyAction(action string, confirmRecreate bool) (Model, tea.Cmd,
 		return m, nil, fmt.Errorf("action %q is not allowed on the %s screen; allowed actions: %s",
 			action, screenName(m.state), strings.Join(allowed, ", "))
 	}
-	if action == ActionRecreate && !confirmRecreate {
-		return m, nil, fmt.Errorf("action %q deletes the branch %s and closes its PR: confirm it with --confirm-recreate",
-			action, m.branchName)
+	if action == ActionRecreate && !consent.Recreate {
+		return m, nil, fmt.Errorf("action %q deletes the branch %s and closes its PR: confirm it with %s",
+			action, m.branchName, FlagConfirmRecreate)
+	}
+	if m.unvalidatedPush() && !consent.Unvalidated {
+		return m, nil, fmt.Errorf("action %q pushes the branch %s, which this run did not validate: confirm it with %s",
+			action, m.plan.PromotionBranch, FlagAllowUnvalidated)
 	}
 
 	next, cmd := m.pressAction(action)

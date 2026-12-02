@@ -152,6 +152,7 @@ func renderOutcome(w io.Writer, out app.Outcome) {
 	list("Steps", steps)
 	line("Hold", out.HoldReason)
 	line("Actions", strings.Join(out.AllowedActions, ", "))
+	line("Requires", strings.Join(out.Requires, ", "))
 	list("Conflicts", bulleted(out.ConflictedFiles))
 	line("Package", out.PackageXMLPath)
 	line("Destructive", out.DestructiveChangesPath)
@@ -306,8 +307,24 @@ func wantsJSON(args []string) bool {
 // outcomeCommands are the commands whose --json document is an app.Outcome.
 var outcomeCommands = map[string]bool{"plan": true, "promote": true, "resume": true, "delta": true, "validate": true}
 
-// jsonFlagError reports a flag error of cmd as the document its --json
-// failures have: an error outcome, or the error alone.
+// jsonArgErrors makes cmd and every command under it report the arguments it
+// refuses the way jsonFlagError reports a flag.
+func jsonArgErrors(cmd *cobra.Command) {
+	if validate := cmd.Args; validate != nil {
+		cmd.Args = func(c *cobra.Command, args []string) error {
+			if err := validate(c, args); err != nil {
+				return jsonFlagError(c, err)
+			}
+			return nil
+		}
+	}
+	for _, sub := range cmd.Commands() {
+		jsonArgErrors(sub)
+	}
+}
+
+// jsonFlagError reports a flag or argument error of cmd as the document its
+// --json failures have: an error outcome, or the error alone.
 func jsonFlagError(cmd *cobra.Command, err error) error {
 	if !outcomeCommands[cmd.Name()] {
 		return jsonFailure(cmd, err)

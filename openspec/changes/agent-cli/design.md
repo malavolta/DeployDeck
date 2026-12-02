@@ -19,7 +19,7 @@ Three layers, each depending only on the one below:
 | The prerequisite check takes `.deploydeck/lock`; the TUI holds it while open | `internal/prereq/lock.go`; `cmd/deploydeck/agent.go` (`defaultAgentDeps` releases it) |
 | `tea.Sequence`'s message type is not exported | `internal/headless/headless.go` (`sequenceOf` recognizes it by reflection) |
 | The spinner and the cherry-pick re-poll re-arm themselves for as long as their screen is shown | `internal/app/headless.go` (`Recurring`) |
-| A promotion to a pull request needs a real org and `gh`; the conflict, collision, delta and no-`gh` paths were run end to end against a local remote | scratch run of the built binary, see `tasks.md` 6.2 |
+| A promotion to a pull request needs a real org and `gh`; the conflict, collision, delta and no-`gh` paths were run end to end against a local remote | scratch run of the built binary, see `tasks.md` 7.2 |
 
 ## Architecture Decisions
 
@@ -34,7 +34,12 @@ Three layers, each depending only on the one below:
 | Effects of a resume | Whatever the rebuilt step does, or none | Landing on a result screen posts the validation comment. | No outward effect before a key; the comment is owed and paid on the key. |
 | `recreate` | Not exposed, or behind a flag | It is how a stale branch is replaced, and it closes a pull request. | Exposed, with `--confirm-recreate`. |
 | Deploy | An action, or nothing | A deploy needs the gate and a typed word in the TUI. | No command and no action. |
-| Manual targets | Promote them step by step with `resume`, or refuse | A manual target is one whose owner wants a person on every screen. | `promote` refuses it. |
+| Manual targets | Promote them step by step with `resume`, or refuse | A manual target is one whose owner wants a person on every screen. | `promote --yes` refuses it, and `resume --action` refuses a held run whose target is manual now. `resume` without `--action` still prints it. |
+| Push of a run that validated nothing | Any `continue`, or its own flag | A reuse with nothing new lands on the push confirmation without a validation; a plain `continue` would push it unseen. | `continue` there needs `--allow-unvalidated`; the outcome names the flag in `requires`, as it names `--confirm-recreate` on a collision. |
+| A job in flight, resumed by a command | Advance like the TUI, or wait | In the TUI the user watches the pilot go on; a command with no action would push with nobody deciding. | `ResumeRun` pauses the pilot: the command waits for the result and stops there. The TUI is unchanged. |
+| A reuse with nothing new over an earlier run | The collision record becomes the run, or the earlier run goes on | Two records of one branch could each be delivered. | The earlier run goes on and the collision record is discarded; its earlier job does not count as this reuse's validation. |
+| The reason of a hold after a resume | The generic resume text, or the screen's blocker | The agent that looks at a run again must see why it waits. | The screen's blocker; a failed push or pull request creation is kept in the record (`blocker`). |
+| Standalone runs | Re-attach their job, or refuse | A standalone run has no flow to continue. | `resume` refuses them. |
 | `override` | Override and continue, or override alone | Pressing `enter` on the next screen skipped the queue query and a `queue` stop. | The override key alone; the pilot or a later `continue` moves on. |
 | `abort` after the picks | An action, or none | The run has nothing to undo that the agent cannot do with git. | None: a run nobody resumes stays where it is. |
 | The working tree at exit | Restore the original branch always, or only when the run ended | A held run needs its branch checked out to be resumed. | Held: left as is. Ended: back to the original branch, under the quit's guard. |
@@ -77,21 +82,23 @@ Drive(ctx, model, cmd)
 plan      Prepare -> Outcome
 promote   no --yes: plan
           Start -> RunInFlight? PickInProgress? -> Select -> manual target? -> ConfirmPlan -> Run -> LeaveRun
-resume    Start -> ResumeRun -> Run -> ResumeErr? -> [ApplyAction -> Run] -> LeaveRun
+resume    Start -> ResumeRun (standalone? held?) -> action and manual target? -> Run -> ResumeErr?
+          -> [ApplyActionWith(action, consent) -> Run] -> LeaveRun
 delta     Start -> ApplyDelta steps -> Run -> LeaveRun
 validate  Start -> ApplyValidation steps -> Run -> LeaveRun
 ```
 
-`ApplyAction` reads the allowed actions from `Outcome`, so the list an agent is shown and the list that is accepted cannot differ. A key that changes nothing (no command, same state, same push phase, same override flag) is reported as a refusal with the screen's notice.
+`ApplyActionWith` reads the allowed actions from `Outcome`, so the list an agent is shown and the list that is accepted cannot differ. Its `Consent` carries the two flags an action can need (`--confirm-recreate`, `--allow-unvalidated`); `Outcome.Requires` names them from the same conditions that refuse the action. A key that changes nothing (no command, same state, same push phase, same override flag) is reported as a refusal with the screen's notice.
 
 ## Run Record And Hold Persistence
 
-`Model.Update` calls `persistHold` after every message. `holdAt` says whether the run rests and on which screen; the record is rewritten only when the snapshot (hold point, pushed, reused, empty override, delta paths, branch head) changes, and the in-memory snapshot is updated only after the write succeeded. The branch head is read when the run arrives on a screen, not on every message.
+`Model.Update` calls `persistHold` after every message. `holdAt` says whether the run rests and on which screen; the record is rewritten only when the snapshot (hold point, pushed, reused, empty override, delta paths, branch head, blocker) changes, and the in-memory snapshot is updated only after the write succeeded. The branch head is read when the run arrives on a screen, not on every message.
 
 | Field | Written | Used by |
 |---|---|---|
 | `holdPoint` | at rest; cleared when the run ends | `resumeStepOf`, the history's `En pausa:` line, `runs list` |
-| `branchHead` | at rest | `branchMoved` |
+| `branchHead` | at rest, and when the validation is launched | `branchMoved`, on every rebuild and on the re-attach to a job in flight |
+| `blocker` | at rest on the push and pull request screens | `holdReason` of the rebuilt screen; `not_validated` also selects the rebuild without a report |
 | `originalBranch` | when the record is created; inherited from the held run whose promotion branch is checked out | `LeaveRun`, the TUI's quit |
 | `sourceBranch`, `commitSubjects` | when the record is created or extended | the rebuilt plan, `runs show` |
 | `reused`, `pushed`, `emptyOverride`, `packageXmlPath`, `destructiveChangesPath` | at rest | the rebuilt model |
@@ -114,15 +121,16 @@ stateDiagram-v2
     Checks --> PRData: push_preparation, pushed
 ```
 
-The mid-cherry-pick resume and the re-attach to a running job are the paths that existed before; they now also restore the reuse flag, the delta paths and the override from the record.
+The mid-cherry-pick resume and the re-attach to a running job are the paths that existed before; they now also restore the reuse flag, the delta paths and the override from the record. The mid-cherry-pick resume restores the commit subjects. The re-attach compares the branch with the head stored when the validation was launched and, when it is a command that resumes (`ResumeRun`), pauses the pilot and owes the validation comment. A rebuild that reads the job's report does not store it again.
 
 ## Threat Matrix
 
 | Surface | Change | Control |
 |---|---|---|
-| `git push -u origin <promotion-branch>` | Reachable with no terminal | `--yes`, an automatic target, and the pilot's rule (this run's validation ended in `Succeeded`); otherwise an explicit `continue` on the push hold |
+| `git push -u origin <promotion-branch>` | Reachable with no terminal | `--yes`, an automatic target, and the pilot's rule (this run's validation ended in `Succeeded`); otherwise an explicit `continue` on the push hold, with `--allow-unvalidated` when the run has no successful validation. Never by a `resume` without `--action`, a run re-attached to its job included |
 | `gh pr create` | Reachable with no terminal | After the push, with an authenticated `gh`; same command and signed marker |
 | Branch delete, local and remote | Reachable through `recreate` | `--confirm-recreate`; only on a collision; only the promotion branch of the plan |
+| A held run of a target made manual | Was continuable one screen at a time | `resume --action` is refused before anything is rebuilt |
 | `sf project deploy validate` (check only) | Reachable with no terminal | Part of `promote --yes`, of `validate`, and of `continue` on the queue review |
 | `sf project deploy quick`, validation cancel, typed deletes | None | No command, no action, no key pressed towards them |
 | Working tree | Left on the promotion branch while a run is held | Restored when the run ends; stray changes refused during a conflict; uncommitted changes refuse a checkout |
@@ -131,13 +139,15 @@ The mid-cherry-pick resume and the re-attach to a running job are the paths that
 ## Known Limits
 
 - Hold reasons, step labels, warnings and the notices quoted in refusals are in Spanish. The refusals of a resume are in Spanish except the two that have English wording (branch gone, branch changed).
-- `resume` without `--action` decides nothing and reaches nothing outside, but it is not free of local effects: it checks out the promotion branch and re-runs the steps that rebuild the screen (the delta files are written again; the queue or the job's report is read from the org).
+- `resume` without `--action` decides nothing and reaches nothing outside, but it is not free of local effects: it checks out the promotion branch and re-runs the steps that rebuild the screen (the delta files are written again; the queue or the job's report is read from the org, and the report is not stored again). For a run re-attached to a job in flight it polls until the job ends, storing each report as a poll does.
 - A failed queue query holds with `continue` allowed, and `continue` starts the validation without the queue. There is no retry action; resuming the run without an action repeats the query.
-- `continue` on a push hold pushes whatever the hold reason says, including a branch this run did not validate. The decision is the caller's.
-- `resume` does not check the target's automation mode: a held run of a manual target, started in the TUI, can be continued one screen at a time.
-- On the mid-cherry-pick resume the outcome's commits carry only `sha`, and the branch head is not compared.
+- `continue` on a push hold pushes after a failed push or a partial success with no further flag; only a run with no successful validation of its own needs `--allow-unvalidated`. The decision is the caller's.
+- On the mid-cherry-pick resume the branch head is not compared: what is on the branch is verified and validated before any push.
+- A commit amended between a hold and its resume is refused like any other change of the branch head, and a file renamed while a conflict is being resolved is refused as a change outside the commit being picked.
+- After a reuse with nothing new over an earlier run, that run rests unvalidated on the push confirmation even when its own earlier job succeeded for the same commits.
+- A failed push or pull request creation is remembered as the hold reason; the error text itself is not stored, so a later `resume` shows the reason without `error`.
 - In a standalone delta outcome `ticket` is the internal `standalone-<base>` and `target` is the base branch.
-- A promotion whose wait for the validation timed out is reported as `validation_failed` while its job is still running; `promote` then refuses the same ticket and target as "in flight" and `resume` re-attaches to the job.
+- A promotion whose wait for the validation timed out is reported as `validation_failed` while its job may still be running; `promote` then refuses the same ticket and target as "in flight" and `resume` re-attaches to the job, waits for it and stops on the result.
 - `plan` takes the instance lock, so it fails while a TUI is open on the repository.
 - After a reuse, `runId` in the outcome can be the id of the earlier run of the branch, not the id the collision was reported with.
 

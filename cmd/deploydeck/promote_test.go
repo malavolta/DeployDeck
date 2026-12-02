@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/malavolta/DeployDeck/internal/app"
+	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/delta"
 	"github.com/malavolta/DeployDeck/internal/exec"
 	"github.com/malavolta/DeployDeck/internal/git"
@@ -104,6 +105,12 @@ type agentEnv struct {
 	emptyPackage bool
 	// destructive: sgd also generates a destructiveChanges.xml.
 	destructive bool
+	// onReport runs each time the validation's report is read.
+	onReport func()
+	// pushFails, prFails, queueFails: that step answers with an error.
+	pushFails, prFails, queueFails bool
+	// manual: the configuration now makes every target manual.
+	manual bool
 }
 
 // agentRepo says what the repository holds besides the ticket's two commits.
@@ -193,8 +200,9 @@ func newAgentEnv(t *testing.T, repo agentRepo) *agentEnv {
 func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.CommandResult, error) {
 	e.mu.Lock()
 	e.calls = append(e.calls, req)
-	originURL, onValidate := e.originURL, e.onValidate
+	originURL, onValidate, onReport := e.originURL, e.onValidate, e.onReport
 	emptyPackage, destructive := e.emptyPackage, e.destructive
+	pushFails, prFails, queueFails := e.pushFails, e.prFails, e.queueFails
 	e.mu.Unlock()
 
 	ok := func(stdout string) (exec.CommandResult, error) {
@@ -211,6 +219,9 @@ func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.Comma
 	case "git":
 		if originURL != "" && has("remote", "get-url", "origin") {
 			return ok(originURL + "\n")
+		}
+		if pushFails && has("push") {
+			return fail("remote: permission denied")
 		}
 		return exec.NewOSRunner().Run(ctx, req)
 	case "sf":
@@ -244,6 +255,8 @@ func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.Comma
 				}
 			}
 			return ok("sgd done")
+		case has("data", "query") && queueFails:
+			return fail("the org did not answer")
 		case has("data", "query"):
 			return ok(`{"status":0,"result":{"totalSize":0,"done":true,"records":[]}}`)
 		case has("project", "deploy", "validate"):
@@ -252,6 +265,9 @@ func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.Comma
 			}
 			return ok(`{"status":0,"result":{"id":"` + agentJob + `","done":false,"state":"Queued"}}`)
 		case has("project", "deploy", "report"):
+			if onReport != nil {
+				onReport()
+			}
 			return ok(`{"status":0,"result":{"status":"` + e.reportStatus + `","numberComponentsTotal":1,"numberComponentsDeployed":1}}`)
 		}
 	case "gh":
@@ -260,6 +276,8 @@ func (e *agentEnv) Run(ctx context.Context, req exec.CommandRequest) (exec.Comma
 			return fail("not logged in")
 		case has("auth", "status"):
 			return ok("Logged in to github.com")
+		case has("pr", "create") && prFails:
+			return fail("pull request create failed")
 		case has("pr", "create"):
 			return ok(agentPRURL + "\n")
 		case has("pr", "view"):
@@ -276,6 +294,9 @@ func (e *agentEnv) compose(dir string) (app.Deps, func(), error) {
 	deps, cleanup, err := defaultAgentDeps(dir)
 	if err != nil {
 		return deps, cleanup, err
+	}
+	if e.manual {
+		deps.Config.Automation.Mode = config.AutomationModeManual
 	}
 	deps.Git = git.New(e)
 	deps.SF = salesforce.New(e)

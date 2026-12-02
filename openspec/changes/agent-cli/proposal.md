@@ -16,7 +16,7 @@ This change adds commands that run the TUI's own model without a terminal. The c
 - A headless driver (`internal/headless`) that runs the `internal/app` model: it executes the commands the model returns and stops when the model waits for a key.
 - A structured outcome built from the model (status, steps, hold reason, allowed actions, conflicted files, run id, URLs) and an exit status per outcome.
 - Resume from every screen where the flow stops: the run record stores the hold point and what cannot be recomputed. The TUI's run history resumes those runs too.
-- Safety rules for unattended use: `--yes` as the plan confirmation, no promotion of a manual target, `--confirm-recreate`, no deploy, no typed confirmation, one command at a time per repository, a refused resume when the branch changed, and no unrelated change carried through a conflict.
+- Safety rules for unattended use: `--yes` as the plan confirmation, no promotion of a manual target, `--confirm-recreate`, `--allow-unvalidated` for the push of a run that validated nothing, no action on a target that became manual, no deploy, no typed confirmation, one command at a time per repository, a refused resume when the branch changed, and no unrelated change carried through a conflict.
 - Docs: README, `docs/AGENTES.md`, HU-025 in `docs/HISTORIAS.md`, `docs/ARQUITECTURA.md`.
 
 ### Out of Scope
@@ -68,9 +68,9 @@ A held run is resumed by running again the last steps that decide nothing (verif
 | Risk | Likelihood | Mitigation |
 |------|------------|------------|
 | An agent pushes a branch and opens a pull request with nobody watching | High (by design) | Only with `--yes`, only on a target whose automation mode is automatic, and only what the pilot would push: a validation of this run that ended in `Succeeded`. Everything else is a hold the agent has to answer. |
-| An agent answers a hold a person should have looked at (a partial promotion, a `SucceededPartial`, a branch nobody validated) | Med | The hold reason and the allowed actions are in the outcome; `docs/AGENTES.md` says which holds need a person. The code does not stop a `continue`. |
+| An agent answers a hold a person should have looked at (a partial promotion, a `SucceededPartial`, a branch nobody validated) | Med | The hold reason and the allowed actions are in the outcome; `docs/AGENTES.md` says which holds need a person. The code does not stop a `continue`, except on the push of a run that validated nothing, which needs `--allow-unvalidated`. |
 | An agent deletes a branch and closes its pull request | Low | `recreate` needs `--confirm-recreate`. |
-| A resume pushes content the run never validated | Low | The record stores the branch head when the run rests; a resume is refused when it differs. Not compared on the mid-cherry-pick path. |
+| A resume pushes content the run never validated | Low | The record stores the branch head when the run rests and when its validation is launched; a resume is refused when it differs. Not compared on the mid-cherry-pick path. A `resume` without `--action` never pushes. |
 | An agent's unrelated edits travel into the promotion | Low | During a conflict, changes are accepted only in the files of the commit being picked; otherwise the working-tree prerequisite blocks. |
 | Resume changes the TUI | Med | Records without the new fields behave as before; the startup offer keeps its rule; existing tests pass unmodified. |
 | Two commands race on one working tree | Low | The instance lock; the second command fails. |

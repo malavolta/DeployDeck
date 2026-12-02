@@ -71,6 +71,12 @@ func newPromoteCmd(deps Deps) *cobra.Command {
 	return cmd
 }
 
+// errManualTarget refuses a command that would decide on target's behalf: a
+// manual target is confirmed step by step, by a person.
+func errManualTarget(target string) error {
+	return fmt.Errorf("target %q is manual (automation.mode); promote it from the TUI or set it to auto", target)
+}
+
 // promoteOutcome runs the promotion of args in the repository at dir until
 // the flow waits for a decision or ends, and returns where it stopped.
 // Without the confirmation it is planOutcome. Every refusal comes before the
@@ -113,8 +119,7 @@ func promoteOutcome(ctx context.Context, dir string, compose func(string) (app.D
 		return fail(err)
 	}
 	if !deps.Config.AutomationFor(sel.Target).Auto {
-		// A manual target is confirmed step by step, by a person.
-		return fail(fmt.Errorf("target %q is manual (automation.mode); promote it from the TUI or set it to auto", sel.Target))
+		return fail(errManualTarget(sel.Target))
 	}
 
 	next, cmd, err := m.ConfirmPlan()

@@ -451,12 +451,14 @@ type Outcome struct {
 	Screen          string          `json:"screen,omitempty"`
 	HoldReason      string          `json:"holdReason,omitempty"`
 	AllowedActions  []string        `json:"allowedActions,omitempty"`
-	ConflictedFiles []string        `json:"conflictedFiles,omitempty"`
-	RunID           string          `json:"runId,omitempty"`
-	JobID           string          `json:"jobId,omitempty"`
-	PRURL           string          `json:"prUrl,omitempty"`
-	CompareURL      string          `json:"compareUrl,omitempty"`
-	ReportPath      string          `json:"reportPath,omitempty"`
+	// Requires are the flags an allowed action is refused without.
+	Requires        []string `json:"requires,omitempty"`
+	ConflictedFiles []string `json:"conflictedFiles,omitempty"`
+	RunID           string   `json:"runId,omitempty"`
+	JobID           string   `json:"jobId,omitempty"`
+	PRURL           string   `json:"prUrl,omitempty"`
+	CompareURL      string   `json:"compareUrl,omitempty"`
+	ReportPath      string   `json:"reportPath,omitempty"`
 	// Branch is the branch a command that ran or resumed the run left the
 	// repository on. The model does not know it: the command fills it in.
 	Branch string `json:"branch,omitempty"`
@@ -544,6 +546,7 @@ func (m Model) Outcome() Outcome {
 	if o.Status == StatusHeld {
 		o.HoldReason = m.holdReason()
 		o.AllowedActions = m.allowedActions()
+		o.Requires = m.requires()
 	}
 	if m.standaloneMode != "" {
 		return m.standaloneOutcome(o)
@@ -622,10 +625,22 @@ func (m Model) outcomeWarnings() []string {
 }
 
 // holdReason says why a held run waits: the pilot's reason when it paused on
-// this screen, else the screen's own blocker.
+// this screen, else the screen's own blocker. A resumed run's pilot pauses on
+// every screen; where the screen has a blocker, that says more.
 func (m Model) holdReason() string {
 	cp, atCheckpoint := checkpointAt(m)
+	own := ""
+	if atCheckpoint {
+		own = cp.hold(m)
+	}
+	if own == "" {
+		// A failure another process hit: only the record knows it.
+		own = blockerReasons[m.restBlocker()]
+	}
 	if atCheckpoint && m.pilot.auto && m.pilot.paused && m.pilot.hold != "" {
+		if m.pilot.hold == holdResumed && own != "" {
+			return own
+		}
 		return m.pilot.hold
 	}
 	switch m.state {
@@ -638,12 +653,28 @@ func (m Model) holdReason() string {
 	case StateValidationStart:
 		return holdValidationNoStart
 	}
-	if atCheckpoint {
-		if reason := cp.hold(m); reason != "" {
-			return reason
-		}
+	if own != "" {
+		return own
 	}
 	return holdAwaitingDecision
+}
+
+// Flags of `resume` an action can need besides --action.
+const (
+	FlagConfirmRecreate  = "--confirm-recreate"
+	FlagAllowUnvalidated = "--allow-unvalidated"
+)
+
+// requires are the flags without which an action the screen allows is
+// refused: recreating the branch, and pushing one this run did not validate.
+func (m Model) requires() []string {
+	switch {
+	case m.state == StateBranchCollision:
+		return []string{FlagConfirmRecreate}
+	case m.unvalidatedPush():
+		return []string{FlagAllowUnvalidated}
+	}
+	return nil
 }
 
 // allowedActions are the decisions the current screen accepts from a program.

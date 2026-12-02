@@ -35,6 +35,53 @@ type holdSnapshot struct {
 	packageXML, destructive string
 	// head is the commit of the promotion branch when the run came to rest.
 	head string
+	// blocker is restBlocker when the run came to rest.
+	blocker string
+}
+
+// What can hold a run on its push or PR screen and be gone from a rebuilt
+// screen: the failure happened in another process, and a branch reused with
+// nothing new looks, from its earlier run's record, like a validated one.
+const (
+	blockerPushFailed   = "push_failed"
+	blockerPRFailed     = "pr_failed"
+	blockerNotValidated = "not_validated"
+)
+
+// blockerReasons are the hold reasons of the blockers a record keeps.
+var blockerReasons = map[string]string{
+	blockerPushFailed:   holdPushFailed,
+	blockerPRFailed:     holdPRFailed,
+	blockerNotValidated: holdNotValidated,
+}
+
+// unvalidatedPush reports whether the run waits on the confirmation of a push
+// it has no successful validation for.
+func (m Model) unvalidatedPush() bool {
+	return m.state == StatePushPreparation && m.pushPhase == pushConfirm && !m.validated()
+}
+
+// restBlocker is the blocker the record keeps for the screen the run rests
+// on: the one this process hit, or the one the resumed record carried, for as
+// long as the screen it belongs to is the one shown.
+func (m Model) restBlocker() string {
+	if m.state != StatePushPreparation || m.prURL != "" {
+		return ""
+	}
+	switch m.pushPhase {
+	case pushConfirm:
+		switch {
+		case !m.validated():
+			return blockerNotValidated
+		case m.pushErr != nil || m.resume.blocker == blockerPushFailed:
+			return blockerPushFailed
+		}
+	case pushReady, pushPRConfirm:
+		if m.prErr != nil || m.resume.blocker == blockerPRFailed {
+			return blockerPRFailed
+		}
+	}
+	return ""
 }
 
 // refusal is why a run cannot be resumed: in the TUI's words and, for a
@@ -58,6 +105,11 @@ type resumeState struct {
 	// commentOwed: the rebuilt result screen held back the validation comment
 	// of its PR. The key that continues the run posts it.
 	commentOwed bool
+	// silent: a command re-attached the run to its job. The comment of the
+	// result is owed instead of posted: nobody decided anything yet.
+	silent bool
+	// blocker is the record's Blocker of the resumed run.
+	blocker string
 }
 
 // resumeReadyMsg ends the checks of a resume. report is the job's report when
@@ -191,6 +243,7 @@ func (m Model) persistHold(prev Model) Model {
 		packageXML:    m.plan.PackageXMLPath,
 		destructive:   m.plan.DestructiveChangesPath,
 		head:          m.held.head,
+		blocker:       m.restBlocker(),
 	}
 	// The branch is read when the run comes to rest, not on every message of
 	// a screen it already rests on. A record written before the head was
@@ -213,7 +266,7 @@ func (m Model) persistHold(prev Model) Model {
 		rec.HoldPoint = want.point
 		rec.Pushed, rec.Reused, rec.EmptyOverride = want.pushed, want.reused, want.emptyOverride
 		rec.PackageXMLPath, rec.DestructiveChangesPath = want.packageXML, want.destructive
-		rec.BranchHead = want.head
+		rec.BranchHead, rec.Blocker = want.head, want.blocker
 		if err := m.deps.Runs.Save(rec); err != nil {
 			return m
 		}
@@ -234,6 +287,7 @@ func snapshotOf(rec runs.Record) holdSnapshot {
 		packageXML:    rec.PackageXMLPath,
 		destructive:   rec.DestructiveChangesPath,
 		head:          rec.BranchHead,
+		blocker:       rec.Blocker,
 	}
 }
 
@@ -359,6 +413,7 @@ func (m Model) restoreHoldFields(rec runs.Record) Model {
 	m.emptyConfirmed = rec.EmptyOverride
 	m.plan = git.RegisterDeltaArtifacts(m.plan, rec.PackageXMLPath, rec.DestructiveChangesPath)
 	m.held = snapshotOf(rec)
+	m.resume.blocker = rec.Blocker
 	return m
 }
 
@@ -418,8 +473,9 @@ func resumeStepOf(rec runs.Record) resumeStep {
 		switch {
 		case rec.Pushed:
 			return resumeByPRData
-		case rec.JobID == "":
-			// A reused branch with nothing new to apply validated nothing.
+		case rec.JobID == "" || rec.Blocker == blockerNotValidated:
+			// A reused branch with nothing new to apply validated nothing,
+			// whatever the earlier run it extends did.
 			return resumeByPushConfirm
 		}
 		return resumeByReport
@@ -639,7 +695,7 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 	if rec.Auto && m.pilotEligible() && m.deps.Config.AutomationFor(rec.Target).Auto {
 		m.pilot = pilot{auto: true, paused: true, hold: holdResumed}
 	}
-	m.resume = resumeState{emptyOverride: rec.EmptyOverride}
+	m.resume = resumeState{emptyOverride: rec.EmptyOverride, blocker: rec.Blocker}
 
 	switch resumeStepOf(rec) {
 	case resumeByBranch:
@@ -654,12 +710,16 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 		if report == nil {
 			return m.refuseResume(rec.RunID, fmt.Errorf("no se pudo leer el reporte del job %s", rec.JobID)), nil
 		}
-		// The report lands as a poll's would, on its result screen.
-		next, cmd := m.armPolling().onReportDone(*report)
+		// The report lands as a poll's would, on its result screen. The run
+		// already stores a terminal one: it is not stored again.
+		replay := *report
+		replay.stored = salesforce.IsTerminal(report.report.Status)
+		next, cmd := m.armPolling().onReportDone(replay)
 		landed, ok := next.(Model)
-		if !ok || !salesforce.IsTerminal(report.report.Status) {
+		if !ok || !replay.stored {
 			return next, cmd
 		}
+		landed.reportPath = m.storedReportPath()
 		// A terminal report's only command is the validation comment of the
 		// PR. A resume reaches nothing outside: the comment waits for the key
 		// that continues the run (payOwedComment).
@@ -716,6 +776,30 @@ func (m Model) continueResume(msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
 	return m, tea.Batch(cmd, next)
 }
 
+// storedReportPath is the newest report file of the run, "" when it has none.
+func (m Model) storedReportPath() string {
+	if m.deps.Runs == nil || m.runID == "" {
+		return ""
+	}
+	file, _, err := m.deps.Runs.LatestReport(m.runID, func([]byte) bool { return true })
+	if err != nil {
+		return ""
+	}
+	return file.Path
+}
+
+// jobBranchMoved refuses the run rec, whose validation is in flight, when its
+// branch is no longer the one that validation was launched for.
+func (m Model) jobBranchMoved(rec runs.Record) error {
+	g := m.deps.Git
+	if g == nil || rec.Mode != "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(m.ctx(), resumeDetectTimeout)
+	defer cancel()
+	return branchMoved(ctx, g, m.deps.GitRoot, rec, git.RenderBranchName(m.deps.Config.BranchFormat, rec.Ticket, rec.Target))
+}
+
 // payOwedComment returns the validation comment a resume held back, once.
 func (m Model) payOwedComment() (Model, tea.Cmd) {
 	if !m.resume.commentOwed {
@@ -738,8 +822,13 @@ func (m Model) engagePilot() Model {
 // startup and waits on the main menu or the run history, as enter on its
 // history row does. The caller runs cmd until the model waits again: it then
 // is on the run's screen, or still on the history with ResumeErr saying why
-// the run could not be rebuilt. A run that is neither held nor in flight is
-// an error and leaves the model as it was.
+// the run could not be rebuilt. A run that is neither held nor in flight, or
+// that is a standalone delta or validation, is an error and leaves the model
+// as it was.
+//
+// Unlike that key, it never lets the run go past its validation: a run
+// re-attached to its job waits on the result with its pilot paused, as every
+// rebuilt screen does, and owes the comment of that result.
 func (m Model) ResumeRun(runID string) (Model, tea.Cmd, error) {
 	switch {
 	case m.deps.Runs == nil:
@@ -753,6 +842,9 @@ func (m Model) ResumeRun(runID string) (Model, tea.Cmd, error) {
 	if err != nil {
 		return m, nil, fmt.Errorf("run %s not found: %w", runID, err)
 	}
+	if rec.Mode != "" {
+		return m, nil, fmt.Errorf("run %s is a standalone %s run; it cannot be resumed", runID, rec.Mode)
+	}
 	if !isResumable(rec, m.repoState) && !isHeldResumable(rec) {
 		return m, nil, fmt.Errorf("run %s is not held: there is nothing to resume", runID)
 	}
@@ -761,6 +853,12 @@ func (m Model) ResumeRun(runID string) (Model, tea.Cmd, error) {
 	next.runsCursor = 0
 	next.state = StateRunHistory
 	next, cmd := next.send(keyEnter)
+	if next.state == StateValidationPolling {
+		if next.pilot.auto {
+			next.pilot = pilot{auto: true, paused: true, hold: holdResumed}
+		}
+		next.resume.silent = true
+	}
 	return next, cmd, nil
 }
 

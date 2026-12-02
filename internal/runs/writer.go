@@ -137,6 +137,10 @@ type Record struct {
 	// the run came to rest. A branch that moved since is no longer what the
 	// run built and validated.
 	BranchHead string `json:"branchHead,omitempty"`
+	// Blocker is what held the run on its push or PR screen that a rebuild
+	// of the screen cannot find again: push_failed, pr_failed or
+	// not_validated (the run reused a complete branch and validated nothing).
+	Blocker string `json:"blocker,omitempty"`
 }
 
 // Writer persists run records under baseDir/.deploydeck/runs/. baseDir is

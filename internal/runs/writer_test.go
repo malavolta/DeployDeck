@@ -1333,3 +1333,36 @@ func TestWriter_Discard_RefusesARecordThatIsMoreThanACollision(t *testing.T) {
 		t.Fatalf("the bare record must be gone (err %v)", err)
 	}
 }
+
+// TestRecord_Blocker_RoundTripsAndIsOmittedWhenEmpty: the blocker of a held
+// run is stored under "blocker"; a run without one writes no such key, and a
+// run.json written before the field existed loads with none.
+func TestRecord_Blocker_RoundTripsAndIsOmittedWhenEmpty(t *testing.T) {
+	base := t.TempDir()
+	w := runs.NewWriter(base)
+	read := func(runID string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(base, ".deploydeck", "runs", runID, "run.json"))
+		if err != nil {
+			t.Fatalf("reading run.json: %v", err)
+		}
+		return string(raw)
+	}
+
+	mustSave(t, w, runs.Record{RunID: "run-blocked", Ticket: "PROJ-1", Target: "UAT", HoldPoint: "push_preparation", Blocker: "push_failed"})
+	got, err := w.Load("run-blocked")
+	if err != nil || got.Blocker != "push_failed" {
+		t.Fatalf("Load: blocker %q, err %v", got.Blocker, err)
+	}
+	if raw := read("run-blocked"); !strings.Contains(raw, `"blocker": "push_failed"`) {
+		t.Errorf("run.json lacks the blocker:\n%s", raw)
+	}
+
+	mustSave(t, w, runs.Record{RunID: "run-plain", Ticket: "PROJ-1", Target: "UAT", HoldPoint: "succeeded"})
+	if raw := read("run-plain"); strings.Contains(raw, `"blocker"`) {
+		t.Errorf("run.json carries a blocker for a run that has none:\n%s", raw)
+	}
+	if got, err := w.Load("run-plain"); err != nil || got.Blocker != "" {
+		t.Fatalf("Load: blocker %q, err %v", got.Blocker, err)
+	}
+}

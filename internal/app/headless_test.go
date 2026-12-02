@@ -774,3 +774,85 @@ func TestOutcome_AllowedActionsPerScreen(t *testing.T) {
 		}
 	}
 }
+
+// TestOutcome_RequiresPerScreen: an outcome names a flag only where an action
+// it allows is refused without it.
+func TestOutcome_RequiresPerScreen(t *testing.T) {
+	validated := func(m *Model) { m.pushPhase, m.report.Status = pushConfirm, "Succeeded" }
+	for s := State(0); s < stateCount; s++ {
+		m := runModel(s)
+		var want []string
+		switch s {
+		case StateBranchCollision:
+			want = []string{"--confirm-recreate"}
+		case StatePushPreparation:
+			validated(&m)
+		}
+		if out := m.Outcome(); !reflect.DeepEqual(out.Requires, want) {
+			t.Errorf("%s: requires = %v, want %v", screenName(s), out.Requires, want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		setup func(m *Model)
+		want  []string
+	}{
+		{"validated", validated, nil},
+		{"partially validated", func(m *Model) { m.pushPhase, m.report.Status = pushConfirm, "SucceededPartial" }, nil},
+		{"nothing validated", func(m *Model) { m.pushPhase = pushConfirm }, []string{"--allow-unvalidated"}},
+		{"nothing validated, push failed", func(m *Model) { m.pushPhase, m.pushErr = pushConfirm, errStub }, []string{"--allow-unvalidated"}},
+		{"pushed", func(m *Model) { m.pushPhase, m.authState = pushReady, github.AuthAuthenticated }, nil},
+	} {
+		m := runModel(StatePushPreparation)
+		tc.setup(&m)
+		out := m.Outcome()
+		if !reflect.DeepEqual(out.Requires, tc.want) {
+			t.Errorf("push preparation, %s: requires = %v, want %v", tc.name, out.Requires, tc.want)
+		}
+		if tc.want != nil && !reflect.DeepEqual(out.AllowedActions, []string{ActionContinue}) {
+			t.Errorf("push preparation, %s: the action is still continue, got %v", tc.name, out.AllowedActions)
+		}
+	}
+}
+
+// TestOutcome_ResumedRunNamesItsBlocker: the pilot of a resumed run waits on
+// every screen. Where the screen has a blocker of its own, that is the reason.
+func TestOutcome_ResumedRunNamesItsBlocker(t *testing.T) {
+	resumed := func(state State, setup func(m *Model)) Model {
+		m := runModel(state)
+		m.report.Status = "Succeeded"
+		m.pilot = pilot{auto: true, paused: true, hold: holdResumed}
+		setup(&m)
+		return m
+	}
+	for _, tc := range []struct {
+		name  string
+		state State
+		setup func(m *Model)
+		want  string
+	}{
+		{"nothing blocks", StatePickVerification, func(m *Model) { m.deltaAllowed = true }, holdResumed},
+		{"failed push, here", StatePushPreparation, func(m *Model) { m.pushPhase, m.pushErr = pushConfirm, errStub }, holdPushFailed},
+		{"failed push, recorded", StatePushPreparation, func(m *Model) { m.pushPhase, m.resume.blocker = pushConfirm, blockerPushFailed }, holdPushFailed},
+		{"failed PR, recorded", StatePushPreparation, func(m *Model) {
+			m.pushPhase, m.authState, m.resume.blocker = pushReady, github.AuthAuthenticated, blockerPRFailed
+		}, holdPRFailed},
+		{"recorded push failure, already pushed", StatePushPreparation, func(m *Model) {
+			m.pushPhase, m.authState, m.resume.blocker = pushReady, github.AuthAuthenticated, blockerPushFailed
+		}, holdResumed},
+		{"failed queue query", StateQueueReview, func(m *Model) { m.queueErr = errStub }, holdQueueFailed},
+		{"empty package", StatePackageReview, func(m *Model) { m.summary.Empty = true }, holdEmptyPackage},
+		{"no validation", StatePushPreparation, func(m *Model) { m.pushPhase, m.report.Status = pushConfirm, "" }, holdNotValidated},
+	} {
+		if got := resumed(tc.state, tc.setup).Outcome().HoldReason; got != tc.want {
+			t.Errorf("%s: hold reason = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	// A configured stop is the pilot's own reason and stays.
+	m := resumed(StatePushPreparation, func(m *Model) { m.pushPhase, m.resume.blocker = pushConfirm, blockerPushFailed })
+	m.pilot.hold = holdConfiguredStop
+	if got := m.Outcome().HoldReason; got != holdConfiguredStop {
+		t.Errorf("configured stop: hold reason = %q", got)
+	}
+}

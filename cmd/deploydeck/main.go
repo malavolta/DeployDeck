@@ -396,6 +396,7 @@ func execute(ctx context.Context, root *cobra.Command, args []string) error {
 	root.SetArgs(args)
 	if wantsJSON(args) {
 		root.SetFlagErrorFunc(jsonFlagError)
+		jsonArgErrors(root)
 	}
 	return root.ExecuteContext(ctx)
 }

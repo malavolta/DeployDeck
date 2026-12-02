@@ -601,3 +601,35 @@ func TestLeaveRun(t *testing.T) {
 		}
 	})
 }
+
+// TestApplyAction_UnvalidatedPushNeedsConsent: continue on the push
+// confirmation of a run with no successful validation is refused, with no
+// effect, unless the caller confirmed pushing it unvalidated.
+func TestApplyAction_UnvalidatedPushNeedsConsent(t *testing.T) {
+	e := newHoldEnv(t, holdConfig())
+	// The branch already holds the ticket's commits; no run put them there.
+	gitRun(t, e.dir, "checkout", "-b", holdBranch, "origin/UAT")
+	gitRun(t, e.dir, "cherry-pick", "origin/feature/PROJ-1~1", "origin/feature/PROJ-1")
+	gitRun(t, e.dir, "checkout", "main")
+	m := e.start()
+	if m.State() != StateBranchCollision {
+		t.Fatalf("want the collision, got %v", m.State())
+	}
+	m, err := e.act(m, ActionReuse, false)
+	if err != nil || !m.unvalidatedPush() {
+		t.Fatalf("a reuse with nothing new waits on an unvalidated push (err %v): %+v", err, m.Outcome())
+	}
+
+	e.assertRefused(m, ActionContinue, false, `action "continue" pushes the branch `+holdBranch, "--allow-unvalidated")
+	// Confirming a recreate is not confirming this.
+	e.assertRefused(m, ActionContinue, true, "--allow-unvalidated")
+
+	next, cmd, err := m.ApplyActionWith(ActionContinue, Consent{Unvalidated: true})
+	if err != nil {
+		t.Fatalf("continue with the consent: %v", err)
+	}
+	m = settleCmds(t, next, cmd)
+	if o := m.Outcome(); o.Status != StatusDelivered || e.git.since(0, "push") != 1 || e.sf.since(0, "project", "deploy", "validate") != 0 {
+		t.Fatalf("with the consent the branch is pushed, unvalidated: %+v", o)
+	}
+}

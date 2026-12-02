@@ -98,14 +98,9 @@ func TestResume_Conflict(t *testing.T) {
 		}
 	}
 	again, code := e.runJSON("resume", "--run", held.RunID)
-	// A run rebuilt on its conflict knows its commits by SHA only.
-	want := held
-	want.Commits = nil
-	for _, c := range held.Commits {
-		want.Commits = append(want.Commits, app.OutcomeCommit{SHA: c.SHA})
-	}
-	if !reflect.DeepEqual(again, want) || code != 2 {
-		t.Errorf("resume without --action = %+v (code %d)\nwant the held outcome %+v", again, code, want)
+	// Commits and their subjects included.
+	if !reflect.DeepEqual(again, held) || code != 2 || len(again.Commits) != 2 || again.Commits[0].Subject != "PROJ-1 add A" {
+		t.Errorf("resume without --action = %+v (code %d)\nwant the held outcome %+v", again, code, held)
 	}
 	if after := e.snapshot(); after != before {
 		t.Errorf("resume without --action had an effect:\n%s\nwas\n%s", after, before)

@@ -23,7 +23,9 @@ type resumeArgs struct {
 	Run             string
 	Action          string
 	ConfirmRecreate bool
-	JSON            bool
+	// AllowUnvalidated confirms pushing a branch the run did not validate.
+	AllowUnvalidated bool
+	JSON             bool
 }
 
 // newResumeCmd builds `resume`: a held run brought back to the screen it
@@ -38,7 +40,8 @@ func newResumeCmd(deps Deps) *cobra.Command {
 		Long: "Brings the run ID back to the point where it stopped and takes the decision ACTION\n" +
 			"there, with the key the interactive screen offers for it; the run then goes on until\n" +
 			"it ends or waits again. Without --action nothing is decided: the run's outcome and\n" +
-			"its allowed actions are printed.\n\n" +
+			"its allowed actions are printed. A run that was cut off while its validation was\n" +
+			"running is waited for first, and stops on the result.\n\n" +
 			"Actions, by where the run waits:\n" +
 			"  branch already exists   reuse | recreate | abort\n" +
 			"  cherry-pick conflict    continue | abort\n" +
@@ -53,7 +56,12 @@ func newResumeCmd(deps Deps) *cobra.Command {
 			"abort on a conflict aborts the cherry-pick and ends the run; on an existing branch\n" +
 			"it only gives up the promotion, leaving the branch and its pull request untouched.\n" +
 			"recreate deletes the existing branch, locally and on origin, which closes its pull\n" +
-			"request: it also needs --confirm-recreate.\n\n" +
+			"request: it also needs --confirm-recreate.\n" +
+			"continue on the push of a run with no successful validation of its own (it reused a\n" +
+			"branch that already had every commit) also needs --allow-unvalidated.\n" +
+			"The outcome names the flag an allowed action needs in its field requires.\n\n" +
+			"An action is refused, before anything changes, for a run whose target is now manual\n" +
+			"(automation.mode). A standalone delta or validation run cannot be resumed.\n\n" +
 			"There is no deploy action and no action cancels a validation or deletes a run's\n" +
 			"branch: those stay in the interactive flow.\n\n" +
 			"With --json the result, errors included, is one JSON document on standard output.\n" +
@@ -76,6 +84,7 @@ func newResumeCmd(deps Deps) *cobra.Command {
 	cmd.Flags().StringVar(&args.Run, "run", "", "id of the run to resume (required)")
 	cmd.Flags().StringVar(&args.Action, "action", "", "decision to take: "+strings.Join(resumeActions, ", ")+"; without it the run's outcome is printed")
 	cmd.Flags().BoolVar(&args.ConfirmRecreate, "confirm-recreate", false, "confirm --action recreate, which deletes the existing branch and closes its pull request")
+	cmd.Flags().BoolVar(&args.AllowUnvalidated, "allow-unvalidated", false, "confirm --action continue on a push this run has no successful validation for (a reused branch with nothing new to apply)")
 	cmd.Flags().BoolVar(&args.JSON, "json", false, "print the result as JSON")
 
 	return cmd
@@ -114,6 +123,12 @@ func resumeOutcome(ctx context.Context, dir string, compose func(string) (app.De
 	if err != nil {
 		return fail(err)
 	}
+	if action != "" && deps.Runs != nil {
+		// Before anything of the run is rebuilt: the refusal has no effect.
+		if rec, lerr := deps.Runs.Load(runID); lerr == nil && !deps.Config.AutomationFor(rec.Target).Auto {
+			return fail(errManualTarget(rec.Target))
+		}
+	}
 	if m, err = headless.Run(ctx, next, cmd); err != nil {
 		return interruptedOutcome(ctx, m, err)
 	}
@@ -124,7 +139,7 @@ func resumeOutcome(ctx context.Context, dir string, compose func(string) (app.De
 		return leaveRun(ctx, m)
 	}
 
-	next, cmd, err = m.ApplyAction(action, args.ConfirmRecreate)
+	next, cmd, err = m.ApplyActionWith(action, app.Consent{Recreate: args.ConfirmRecreate, Unvalidated: args.AllowUnvalidated})
 	if err != nil {
 		// Refused: the run is where the resume found it.
 		at := leaveRun(ctx, m)

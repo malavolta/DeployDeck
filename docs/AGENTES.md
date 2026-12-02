@@ -2,7 +2,7 @@
 
 DeployDeck tiene comandos que ejecutan el mismo flujo que la TUI sin terminal: las elecciones entran como flags, el comando nunca pregunta y termina con un resultado en JSON y un código de salida. Esta guía es para el agente que los ejecuta y para quien lo configura. Con ella se puede llevar una promoción hasta la PR sin leer nada más.
 
-Los nombres de campos, estados, pantallas y acciones están en inglés y son estables. Los textos de `holdReason`, las etiquetas de `steps`, los `warnings` y algunos mensajes de error son los de la TUI y están en español: léelos como texto para mostrar y decide siempre por `status`, `screen` y `allowedActions`.
+Los nombres de campos, estados, pantallas y acciones están en inglés y son estables. Los textos de `holdReason`, las etiquetas de `steps`, los `warnings` y algunos mensajes de error son los de la TUI y están en español: léelos como texto para mostrar y decide siempre por `status`, `screen`, `allowedActions` y `requires`.
 
 ## Comandos
 
@@ -10,7 +10,7 @@ Los nombres de campos, estados, pantallas y acciones están en inglés y son est
 | --- | --- | --- |
 | `deploydeck plan --ticket T --target B [--source S] [--commits a,b]` | Arma el plan: commits, rama de promoción, org, avisos | Ninguno |
 | `deploydeck promote --ticket T --target B [--source S] [--commits a,b] --yes` | Ejecuta la promoción hasta la PR | Rama, cherry-picks, delta, validación CheckOnly, push, PR |
-| `deploydeck resume --run ID [--action A] [--confirm-recreate]` | Retoma un run detenido y toma una decisión | Los de la acción |
+| `deploydeck resume --run ID [--action A] [--confirm-recreate] [--allow-unvalidated]` | Retoma un run detenido y toma una decisión | Los de la acción |
 | `deploydeck delta --base B` | Genera el delta de lo que está en `HEAD` contra `origin/B` | Ficheros locales y un run |
 | `deploydeck validate --manifest P --target B` | Valida un `package.xml` contra el sandbox de `B` (CheckOnly) y espera el resultado | Un job de validación y un run |
 | `deploydeck runs list` | Lista los runs locales, del más nuevo al más viejo | Ninguno |
@@ -18,7 +18,7 @@ Los nombres de campos, estados, pantallas y acciones están en inglés y son est
 | `deploydeck doctor --json` | Prerequisitos | Ninguno |
 | `deploydeck release status [TICKET] --json` | Tablero de release | Ninguno |
 
-Todos aceptan `--json`. Úsalo siempre: el resultado, errores incluidos, es un único documento JSON en la salida estándar y nada más. Sin `--json` se imprime una forma legible y los errores van a la salida de error.
+Todos aceptan `--json`. Úsalo siempre: el resultado, errores incluidos, es un único documento JSON en la salida estándar y nada más. También lo son los errores de un flag desconocido o de un argumento de más o de menos (`plan extra --json`, `runs show --json`). Sin `--json` se imprime una forma legible y los errores van a la salida de error.
 
 Ejecuta los comandos desde el directorio del proyecto (donde está `deploydeck.yaml`).
 
@@ -27,7 +27,7 @@ Ejecuta los comandos desde el directorio del proyecto (donde está `deploydeck.y
 1. `git fetch`. `plan`, `promote` y `delta` leen las referencias remotas (`origin/<rama>`) tal como están; `plan` y `delta` no hacen fetch.
 2. Árbol de trabajo limpio. Con cambios sin confirmar en ficheros versionados los comandos fallan con `blocking prerequisites: working tree: …`.
 3. `deploydeck doctor --json` con `"blocking": false`. Si hay un chequeo con `"status": "blocking"`, su `fixCommand` dice cómo arreglarlo.
-4. El destino tiene que estar en modo automático (`automation.mode: auto`, el valor por defecto). `promote` rechaza un destino manual.
+4. El destino tiene que estar en modo automático (`automation.mode: auto`, el valor por defecto). `promote --yes` y `resume --action` rechazan un destino manual.
 
 ## El ciclo
 
@@ -37,7 +37,7 @@ promote --yes                → lee status y el código de salida
   delivered (0)              → fin: prUrl
   delivered_without_pr (4)   → fin: rama pusheada, sin PR (compareUrl)
   validation_failed (3)      → fin: mira el reporte con runs show
-  held (2)                   → lee screen, holdReason y allowedActions
+  held (2)                   → lee screen, holdReason, allowedActions y requires
       decide, actúa en el repositorio si hace falta
       resume --run <runId> --action <acción>   → vuelve a leer status
   error (1)                  → lee error; nada más que hacer con ese comando
@@ -97,6 +97,8 @@ Sin `--commits` el plan toma los commits que la pantalla de selección preselecc
 
 Cuando `status` es `held`, `screen` dice dónde se detuvo el run y `allowedActions` qué acepta `resume`. Cualquier otra acción es un error que lista las permitidas y no cambia nada.
 
+`requires` lista los flags sin los que una de esas acciones se rechaza: `["--confirm-recreate"]` en `branch_collision` (lo exige `recreate`; `reuse` y `abort` no) y `["--allow-unvalidated"]` en el push de un run que no validó nada (lo exige `continue`). En cualquier otra parada el campo no aparece.
+
 | `screen` | Se detiene cuando | `holdReason` | `allowedActions` |
 | --- | --- | --- | --- |
 | `branch_collision` | la rama de promoción ya existe, en local o en origin | `la rama de promoción ya existe` | `reuse`, `recreate`, `abort` |
@@ -111,11 +113,13 @@ Cuando `status` es `held`, `screen` dice dónde se detuvo el run y `allowedActio
 | `validation_start` | la validación no pudo iniciarse | `la validación no pudo iniciarse` | ninguna |
 | `succeeded` | la validación no terminó en `Succeeded` (por ejemplo `SucceededPartial`) | `la validación no terminó en Succeeded` | `continue` |
 | `push_preparation` | el push falló | `el push falló` | `continue` |
-| `push_preparation` | el run no validó nada (rama reutilizada sin nada nuevo) | `esta corrida no tiene una validación exitosa` | `continue` |
+| `push_preparation` | el run no validó nada (rama reutilizada sin nada nuevo) | `esta corrida no tiene una validación exitosa` | `continue` (exige `--allow-unvalidated`) |
 | `push_preparation` | falló la creación de la PR | `la creación del PR falló` | `continue` |
 | el punto configurado | la pantalla está en `automation.stops` | `parada configurada en automation.stops` | `continue` (`override` si el package está vacío) |
 
 Otros dos textos de `holdReason`: `run reanudado: confirma para continuar` (un run retomado que no tiene ningún bloqueo en su pantalla) y `el flujo espera una confirmación` (un run que no es automático).
+
+El motivo de una parada es el mismo en el comando que la encontró y en cualquier `resume` posterior: si la pantalla tiene un bloqueo propio (push fallido, creación de la PR fallida, consulta de cola fallida, package vacío, run sin validación exitosa), `holdReason` es ese bloqueo y no el texto de run reanudado. Un push o una PR fallidos se recuerdan en el run hasta que el reintento sale bien.
 
 Qué hace cada acción:
 
@@ -126,7 +130,7 @@ Qué hace cada acción:
 | `continue` | `package_review` | Confirma el package y consulta la cola |
 | `continue` | `queue_review` | **Inicia la validación**, también si la consulta de la cola falló |
 | `continue` | `succeeded` | Pasa al push; en un run automático el push y la PR siguen solos |
-| `continue` | `push_preparation`, sin push | **Hace el push**, también si el run no validó nada |
+| `continue` | `push_preparation`, sin push | **Hace el push**. Si el run no validó nada exige `--allow-unvalidated` |
 | `continue` | `push_preparation`, con push | Crea la PR. Solo se ofrece con `gh` autenticado |
 | `override` | `package_review` con package vacío | Acepta validar un package vacío. Solo eso: el run sigue solo o vuelve a detenerse con `continue` |
 | `reuse` | `branch_collision` | Reutiliza la rama y aplica solo los commits que le faltan |
@@ -136,7 +140,9 @@ Qué hace cada acción:
 
 Después de una acción, un run automático sigue solo hasta la PR o hasta la siguiente parada. No existe `abort` después de los cherry-picks: un run que nadie retoma se queda donde está.
 
-`resume --run ID` sin `--action` no decide nada: reconstruye la pantalla del run e imprime su resultado y sus acciones. No hace push, no crea ni comenta PRs y no inicia validaciones. Sí toca el repositorio local: deja la rama de promoción en checkout y vuelve a ejecutar los pasos que reconstruyen la pantalla (regenera el delta, vuelve a consultar la cola o lee el reporte del job).
+`resume --run ID` sin `--action` no decide nada: reconstruye la pantalla del run e imprime su resultado y sus acciones. No hace push, no crea ni comenta PRs y no inicia validaciones. Sí toca el repositorio local: deja la rama de promoción en checkout y vuelve a ejecutar los pasos que reconstruyen la pantalla (regenera el delta, vuelve a consultar la cola o lee el reporte del job). El reporte se lee sin guardar otra copia: el directorio del run queda con los mismos ficheros.
+
+Un run cuyo comando se cortó mientras la validación corría (su job sigue en Salesforce) también se retoma con `resume --run ID`: el comando espera el resultado del job y se detiene en la pantalla del resultado. Si la validación terminó bien, la respuesta es `held` en `succeeded` con `continue`; el push y la PR solo ocurren con `--action continue`. Si la rama de promoción cambió desde que se lanzó la validación, se rechaza como cualquier otro `resume`.
 
 No hay acción de reintento. Para `delta_generation` y `validation_start`, corrige la causa (`error` la dice) y ejecuta `resume --run ID`: el run se reconstruye hasta el package o hasta la cola, y desde ahí `continue`. Para una consulta de cola fallida, `resume --run ID` sin acción repite la consulta.
 
@@ -156,6 +162,7 @@ deploydeck promote --ticket PROJ-1 --target UAT --yes --json   # código 2
   "screen": "branch_collision",
   "holdReason": "la rama de promoción ya existe",
   "allowedActions": ["reuse", "recreate", "abort"],
+  "requires": ["--confirm-recreate"],
   "runId": "PROJ-1-to-UAT-20261201205521",
   "branch": "main"
 }
@@ -174,7 +181,29 @@ deploydeck resume --run PROJ-1-to-UAT-20261201205521 --action recreate --confirm
 deploydeck resume --run PROJ-1-to-UAT-20261201205521 --action abort --json   # aborted, código 3
 ```
 
-Si `reuse` no encuentra nada nuevo que aplicar, el run pasa directo al push y se detiene con `esta corrida no tiene una validación exitosa`: `continue` ahí pushea una rama que este run no validó. Sin `--confirm-recreate`, `recreate` falla con `action "recreate" deletes the branch deploy/PROJ-1-to-UAT and closes its PR: confirm it with --confirm-recreate`.
+Sin `--confirm-recreate`, `recreate` falla con `action "recreate" deletes the branch deploy/PROJ-1-to-UAT and closes its PR: confirm it with --confirm-recreate`. `recreate` funciona también cuando el repositorio está en la rama que hay que borrar (donde lo deja un run detenido): antes de borrarla vuelve a la rama en la que empezó ese run.
+
+Si `reuse` no encuentra nada nuevo que aplicar, el run pasa directo al push y se detiene sin haber validado nada:
+
+```json
+{
+  "status": "held",
+  "screen": "push_preparation",
+  "holdReason": "esta corrida no tiene una validación exitosa",
+  "allowedActions": ["continue"],
+  "requires": ["--allow-unvalidated"],
+  "runId": "PROJ-1-to-UAT-20261201101500",
+  "branch": "deploy/PROJ-1-to-UAT"
+}
+```
+
+(Abreviado.) `continue` ahí pushea una rama que este run no validó, y por eso exige su propio flag: sin `--allow-unvalidated` falla con `action "continue" pushes the branch deploy/PROJ-1-to-UAT, which this run did not validate: confirm it with --allow-unvalidated` y no cambia nada.
+
+```sh
+deploydeck resume --run PROJ-1-to-UAT-20261201101500 --action continue --allow-unvalidated --json
+```
+
+Si la rama ya tenía un run anterior, ese run es el que continúa: el `runId` de la respuesta es el suyo, el registro de la colisión desaparece y la rama se entrega una sola vez. La validación de ese run anterior no cuenta como validación de este: el flag se exige igual. Si no había run anterior (la rama se armó a mano), el run es el de la colisión.
 
 ### Conflicto, resuelto en el repositorio
 
@@ -279,13 +308,14 @@ deploydeck runs show PROJ-1-to-UAT-20261201101500 --json
 
 `report.componentFailures` y `report.testFailures` dicen qué falló (ver [Resumen de validación](#resumen-de-validación)). Corrige en la rama origen, `git fetch` y promociona de nuevo: la rama de promoción sigue existiendo, así que el run se detiene en `branch_collision`; `reuse` añade los commits nuevos y valida otra vez.
 
-Si la espera del job se agotó, el estado también es `validation_failed` pero el job sigue en Salesforce: `promote` del mismo ticket y destino responde `run <id> … is in flight` y `resume --run <id>` vuelve a esperar el resultado.
+Si la espera del job se agotó, el estado también es `validation_failed` pero el job puede seguir corriendo en Salesforce: `promote` del mismo ticket y destino responde `run <id> … is in flight` y `resume --run <id>` vuelve a esperar el resultado y se detiene en él.
 
 ## Lo que un agente no puede hacer
 
 - **Desplegar.** El quick deploy no tiene comando ni acción.
 - **Confirmaciones tecleadas** (`DESPLEGAR`, `CANCELAR`, `BORRAR`): cancelar una validación y borrar la rama de un run solo se hacen en la TUI.
-- **Promocionar a un destino manual.** `promote --yes` falla con `target "<B>" is manual (automation.mode); promote it from the TUI or set it to auto`.
+- **Promocionar a un destino manual ni decidir sobre él.** `promote --yes` falla con `target "<B>" is manual (automation.mode); promote it from the TUI or set it to auto`. `resume --action` falla con el mismo mensaje, sin cambiar nada, si el destino del run pasó a manual después de la parada; `resume` sin `--action` sigue imprimiendo el run.
+- **Retomar un run suelto.** `resume` de un run de `delta` o de `validate` falla con `run <id> is a standalone <mode> run; it cannot be resumed`.
 - **Re-promocionar al siguiente entorno** o limpiar ramas: son pantallas de la TUI.
 
 Lo que exige un flag propio:
@@ -294,8 +324,11 @@ Lo que exige un flag propio:
 | --- | --- |
 | `--yes` en `promote` | Confirmar el plan. Autoriza la rama, la validación, el push y la PR |
 | `--confirm-recreate` en `resume` | `--action recreate`, que borra la rama y cierra su PR |
+| `--allow-unvalidated` en `resume` | `--action continue` en el push de un run sin validación exitosa (rama reutilizada sin nada nuevo) |
 
-Para quien configura el agente: `continue` no comprueba nada más que lo que comprueba la tecla de la TUI. Un agente puede continuar una promoción parcial, un package con cambios destructivos, una validación `SucceededPartial` o el push de una rama sin validar. Si alguna de esas decisiones debe tomarla una persona, dilo en las instrucciones del agente o pon el destino en `mode: manual`.
+El resultado de una parada nombra el flag que hace falta en `requires`.
+
+Para quien configura el agente: `continue` no comprueba nada más que lo que comprueba la tecla de la TUI. Un agente puede continuar una promoción parcial, un package con cambios destructivos o una validación `SucceededPartial`, y con `--allow-unvalidated` el push de una rama que el run no validó. Si alguna de esas decisiones debe tomarla una persona, dilo en las instrucciones del agente o pon el destino en `mode: manual`.
 
 ## Reglas prácticas
 
@@ -304,8 +337,16 @@ Para quien configura el agente: `continue` no comprueba nada más que lo que com
 - **Mientras un run está detenido, el repositorio se queda en la rama de promoción** (salvo en `branch_collision`, donde no se llegó a cambiar de rama). No cambies de rama ni hagas commits en ella por tu cuenta. Cuando el run termina (`delivered`, `delivered_without_pr`, `validation_failed`, `canceled`, `aborted`) el comando vuelve a la rama en la que estaba el repositorio al empezar. `branch` dice en qué rama quedó.
 - **No edites ficheros ajenos al conflicto** mientras lo resuelves, ni dejes cambios sin confirmar entre comandos.
 - **No modifiques la rama de promoción entre una parada y su `resume`.** Si la rama ya no apunta al commit en el que el run la dejó, el `resume` se rechaza con `run <id> no longer matches branch <b>: the branch changed after this run stopped; start a new promotion`.
-- **Una interrupción no deshace nada.** Con SIGINT el comando termina con `error` que empieza por `interrupted:` y, si el run ya existía, termina con `(run <id>)`; lo ya hecho queda hecho. `runs show` dice dónde quedó.
+- **Una interrupción no deshace nada.** Con SIGINT el comando termina con `error` que empieza por `interrupted:` y, si el run ya existía, termina con `(run <id>)`; lo ya hecho queda hecho. `runs show` dice dónde quedó. Si se cortó durante la validación, `resume --run <id>` espera el resultado y se detiene en él.
 - **`runs list --json`** encuentra los runs detenidos: son los que tienen `holdPoint`.
+
+## Límites conocidos
+
+- **Un commit enmendado entre una parada y su `resume` se rechaza.** `git commit --amend` en la rama de promoción cambia el commit al que apunta, igual que un commit nuevo: `run <id> no longer matches branch <b>: …`. Empieza otra promoción.
+- **Un fichero renombrado mientras se resuelve un conflicto se rechaza.** El nombre nuevo no es un fichero del commit que se está aplicando: `uncommitted changes outside the cherry-pick in progress: …`. Resuelve el conflicto sin renombrar.
+- **Retomar un conflicto no compara la rama.** Es el único `resume` que no comprueba que la rama siga en el commit en el que el run la dejó. Lo que haya en ella se verifica y se valida antes de cualquier push.
+- **Una consulta de cola fallida solo ofrece `continue`**, que inicia la validación sin haber visto la cola. Para repetir la consulta: `resume --run ID` sin acción.
+- **Una espera agotada se informa como `validation_failed`** aunque el job pueda seguir corriendo en Salesforce. `resume --run ID` vuelve a esperarlo.
 
 ## Referencia JSON
 
@@ -320,12 +361,13 @@ Los campos vacíos se omiten.
 | `target` | string | Rama destino. En `delta`, la rama base |
 | `org` | string | Alias del sandbox |
 | `promotionBranch` | string | Rama de promoción, o el nombre que tendrá |
-| `commits` | array | `sha`, `shortSha`, `subject`. Tras retomar un conflicto solo trae `sha` |
+| `commits` | array | `sha`, `shortSha`, `subject` |
 | `warnings` | array de string | Avisos del plan y de la verificación |
 | `steps` | array | `label` y `status` de los nueve pasos; ausente en `plan` y en los modos sueltos |
 | `screen` | string | Pantalla en la que quedó el flujo |
 | `holdReason` | string | Por qué espera (solo con `held`) |
 | `allowedActions` | array de string | Acciones que acepta `resume` (solo con `held`) |
+| `requires` | array de string | Flags de `resume` sin los que una acción permitida se rechaza: `--confirm-recreate` (para `recreate`) o `--allow-unvalidated` (para `continue`). Solo en `branch_collision` y en el push de un run sin validación exitosa |
 | `conflictedFiles` | array de string | Ficheros en conflicto |
 | `runId` | string | Id del run; es lo que recibe `resume --run` y `runs show` |
 | `jobId` | string | Id del job de validación |
@@ -448,6 +490,11 @@ Si falla, imprime `{"error": "release status: <mensaje>"}` y sale con 1.
 | `run <id> … is in flight; resume it with …` | Ya hay un run de ese ticket y destino a medias: `resume` |
 | `a cherry-pick is in progress in the repository; resume or abort its run first` | Hay un conflicto de otro run pendiente: `runs list --json` |
 | `run <id> is not held: there is nothing to resume` | El run terminó (entregado o abortado) |
+| `run <id> is a standalone <mode> run; it cannot be resumed` | Es un run de `delta` o de `validate`: no se retoma; ejecuta el comando otra vez |
+| `target "<B>" is manual (automation.mode); promote it from the TUI or set it to auto` | El destino es manual: `promote --yes` y `resume --action` no deciden sobre él |
+| `action "continue" pushes the branch <b>, which this run did not validate: confirm it with --allow-unvalidated` | El run no validó nada: repite con `--allow-unvalidated` si de verdad quieres pushear esa rama |
+| `action "recreate" deletes the branch <b> and closes its PR: confirm it with --confirm-recreate` | Repite con `--confirm-recreate` |
+| `run <id> no longer matches branch <b>: the branch changed after this run stopped; start a new promotion` | La rama cambió desde la parada o desde que se lanzó la validación: empieza otra promoción |
 | `action "<A>" is not allowed on the <screen> screen; allowed actions: <lista>` | Usa una de la lista |
 | `action "<A>" is not allowed: the <screen> screen accepts no action` | Esa pantalla no acepta acciones |
 | `unknown action "<A>"; actions: continue, abort, reuse, recreate, override` | La acción no existe |
