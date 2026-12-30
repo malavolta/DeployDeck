@@ -5,6 +5,8 @@
 package git
 
 import (
+	"strings"
+
 	"github.com/malavolta/DeployDeck/internal/exec"
 )
 
@@ -13,10 +15,26 @@ import (
 // repository root itself (via RepoRoot) rather than trusting a cached or
 // shell-cd'd working directory.
 type Service struct {
-	runner exec.Runner
+	runner    exec.Runner
+	localOnly bool
 }
 
 // New returns a Service backed by runner.
 func New(runner exec.Runner) *Service {
 	return &Service{runner: runner}
+}
+
+// WithLocalOnly configures whether remote-tracking refs (origin/<branch>) and
+// git fetch are bypassed in favor of local branches. Returns s for chaining.
+func (s *Service) WithLocalOnly(v bool) *Service {
+	s.localOnly = v
+	return s
+}
+
+func (s *Service) ref(branch string) string {
+	bare := strings.TrimPrefix(branch, "origin/")
+	if s.localOnly {
+		return bare
+	}
+	return "origin/" + bare
 }

@@ -89,6 +89,9 @@ func progressSteps(m Model) []progressStep {
 			steps[i].status = stepPending
 		}
 	}
+	if m.deps.Config.LocalOnly {
+		return steps[:stepPush]
+	}
 	return steps
 }
 

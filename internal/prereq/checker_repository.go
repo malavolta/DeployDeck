@@ -26,6 +26,10 @@ func (c *Checker) CheckRepository(ctx context.Context) ([]PrereqCheck, error) {
 		{Name: "git repository", Status: StatusOK, Detail: fmt.Sprintf("repository root: %s", root)},
 	}
 
+	if c.Config.LocalOnly {
+		return checks, nil
+	}
+
 	hasOrigin, err := c.Git.HasRemote(ctx, root, "origin")
 	if err != nil {
 		return nil, fmt.Errorf("prereq: checking origin remote: %w", err)

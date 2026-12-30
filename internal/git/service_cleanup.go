@@ -188,10 +188,11 @@ func (s *Service) IsMergedInto(ctx context.Context, dir, branch, target string) 
 		return false, err
 	}
 
-	req := newRequest(root, "merge-base", "--is-ancestor", branch, "origin/"+target)
+	targetRef := s.ref(target)
+	req := newRequest(root, "merge-base", "--is-ancestor", branch, targetRef)
 	result, err := s.runner.Run(ctx, req)
 	if err != nil {
-		return false, fmt.Errorf("git: checking whether %q is merged into origin/%s in %s: %w", branch, target, root, err)
+		return false, fmt.Errorf("git: checking whether %q is merged into %s in %s: %w", branch, targetRef, root, err)
 	}
 
 	switch result.ExitCode {
@@ -200,7 +201,7 @@ func (s *Service) IsMergedInto(ctx context.Context, dir, branch, target string) 
 	case 1:
 		return false, nil
 	default:
-		return false, fmt.Errorf("git: checking whether %q is merged into origin/%s in %s: %s", branch, target, root, strings.TrimSpace(string(result.Stderr)))
+		return false, fmt.Errorf("git: checking whether %q is merged into %s in %s: %s", branch, targetRef, root, strings.TrimSpace(string(result.Stderr)))
 	}
 }
 

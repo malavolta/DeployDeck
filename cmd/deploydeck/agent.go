@@ -33,6 +33,7 @@ func defaultAgentDeps(dir string) (app.Deps, func(), error) {
 	if err != nil {
 		return app.Deps{}, func() {}, err
 	}
+	g.WithLocalOnly(cfg.LocalOnly)
 	deps := composeAppDeps(runner, g, cfg, r)
 
 	// The check runs on the flow's own goroutine.

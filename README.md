@@ -135,6 +135,11 @@ delta:
 
 # --- optional below ---
 
+# Local-only mode: skips every remote-repository operation (git fetch, origin
+# remote check, gh check, push and PR creation) and operates purely against
+# local branches. Defaults to false.
+localOnly: false
+
 # Deploy gate: before the real deploy to a gated target, the run's PR must be
 # approved by the listed reviewers, have no unresolved threads, carry
 # DeployDeck's validation comment, and have a valid signature — or it's blocked.

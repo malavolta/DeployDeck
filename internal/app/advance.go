@@ -1,6 +1,8 @@
 package app
 
 import (
+	"strings"
+
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/malavolta/DeployDeck/internal/salesforce"
@@ -47,11 +49,25 @@ func (m Model) advanceQueue() (Model, tea.Cmd) {
 	return m, tea.Batch(m.validateCmd(), spin)
 }
 
+func (m Model) baseRef(branch string) string {
+	bare := strings.TrimPrefix(branch, "origin/")
+	if m.deps.Config.LocalOnly {
+		return bare
+	}
+	return "origin/" + bare
+}
+
 // advanceToPush opens push preparation from the success screen. A run with
 // no promotion branch (a standalone validate — HU-018) never created a
 // deliverable branch, so push is nonsensical: `git push -u origin ""` is an
-// invalid refspec (adversarial-review Finding 3).
+// invalid refspec (adversarial-review Finding 3). When localOnly is true,
+// push and PR are skipped and the run remains on StateSucceeded.
 func (m Model) advanceToPush() (Model, tea.Cmd) {
+	if m.deps.Config.LocalOnly {
+		m.notice = "modo localOnly: se omitió push y PR"
+		m.state = StateSucceeded
+		return m, nil
+	}
 	if m.plan.PromotionBranch == "" {
 		m.notice = noBranchNotice
 		return m, nil

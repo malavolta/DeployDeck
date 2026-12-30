@@ -76,11 +76,13 @@ func (c *Checker) Check(ctx context.Context) ([]PrereqCheck, error) {
 	}
 	all = append(all, aliasChecks...)
 
-	ghCheck, err := c.CheckGH(ctx)
-	if err != nil {
-		return nil, err
+	if !c.Config.LocalOnly {
+		ghCheck, err := c.CheckGH(ctx)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, ghCheck)
 	}
-	all = append(all, ghCheck)
 
 	aiCheck, err := c.CheckAI(ctx)
 	if err != nil {

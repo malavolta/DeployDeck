@@ -21,7 +21,7 @@ func (s *Service) CommitsInRange(ctx context.Context, dir, target, source string
 		return nil, err
 	}
 
-	rangeArg := fmt.Sprintf("origin/%s..origin/%s", target, source)
+	rangeArg := fmt.Sprintf("%s..%s", s.ref(target), s.ref(source))
 	req := newRequest(root,
 		"rev-list", "--reverse", "--topo-order", "--no-commit-header",
 		"--format="+commitLogFormat, rangeArg,

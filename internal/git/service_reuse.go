@@ -46,6 +46,9 @@ const (
 // Checkout -> FastForwardBranch order): `git merge --ff-only` merges into
 // whatever is currently checked out.
 func (s *Service) FastForwardBranch(ctx context.Context, dir, branch string) (FFResult, error) {
+	if s.localOnly {
+		return FFRemoteAbsent, nil
+	}
 	root, err := s.RepoRoot(ctx, dir)
 	if err != nil {
 		return FFUpToDate, err

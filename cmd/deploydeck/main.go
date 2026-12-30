@@ -292,6 +292,7 @@ func defaultRunTUI(dir string) error {
 	if err != nil {
 		return err
 	}
+	g.WithLocalOnly(cfg.LocalOnly)
 
 	// Cache dir failure leaves cacheDir "" so every check is live.
 	cacheDir, _ := os.UserCacheDir()

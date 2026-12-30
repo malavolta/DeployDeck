@@ -206,8 +206,8 @@ func (s *Service) orderedAndClassified(ctx context.Context, dir, target, source 
 		return nil, nil
 	}
 
-	targetRef := "origin/" + target
-	sourceRef := "origin/" + source
+	targetRef := s.ref(target)
+	sourceRef := s.ref(source)
 
 	cherryMarkers, err := s.Cherry(ctx, dir, targetRef, sourceRef)
 	if err != nil {

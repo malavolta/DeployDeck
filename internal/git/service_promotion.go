@@ -41,8 +41,10 @@ func (s *Service) CreatePromotionBranch(ctx context.Context, dir, target, branch
 		return err
 	}
 
-	if err := s.fetchOrigin(ctx, root); err != nil {
-		return err
+	if !s.localOnly {
+		if err := s.fetchOrigin(ctx, root); err != nil {
+			return err
+		}
 	}
 
 	exists, err := s.BranchExists(ctx, root, branchName)
@@ -53,7 +55,7 @@ func (s *Service) CreatePromotionBranch(ctx context.Context, dir, target, branch
 		return fmt.Errorf("%w: %q", ErrPromotionBranchExists, branchName)
 	}
 
-	baseRef := "origin/" + target
+	baseRef := s.ref(target)
 	req := newRequest(root, "checkout", "-b", branchName, baseRef)
 	result, err := s.runner.Run(ctx, req)
 	if err != nil {

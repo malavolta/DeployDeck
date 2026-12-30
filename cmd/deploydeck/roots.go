@@ -120,7 +120,7 @@ func newChecker(cfg config.Config, r roots) (*prereq.Checker, error) {
 	return &prereq.Checker{
 		GitRoot:       r.GitRoot,
 		ArtifactsRoot: r.ArtifactsRoot,
-		Git:           git.New(runner),
+		Git:           git.New(runner).WithLocalOnly(cfg.LocalOnly),
 		SF:            salesforce.New(runner),
 		Config:        cfg,
 		// ConfigPath composes from r.ConfigDir (config-validation-wiring

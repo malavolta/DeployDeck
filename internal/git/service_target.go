@@ -37,7 +37,7 @@ func (s *Service) revParseVerify(ctx context.Context, dir, ref string) (sha stri
 // rama destino"). ok is false when origin/<target> does not resolve
 // (the branch does not exist on origin), not an error.
 func (s *Service) RemoteHead(ctx context.Context, dir, target string) (sha string, ok bool, err error) {
-	return s.revParseVerify(ctx, dir, "origin/"+target)
+	return s.revParseVerify(ctx, dir, s.ref(target))
 }
 
 // BranchExists reports whether branch resolves locally or as an origin
@@ -52,7 +52,11 @@ func (s *Service) BranchExists(ctx context.Context, dir, branch string) (bool, e
 		return true, nil
 	}
 
-	_, ok, err := s.revParseVerify(ctx, dir, "origin/"+branch)
+	if s.localOnly {
+		return false, nil
+	}
+
+	_, ok, err := s.revParseVerify(ctx, dir, s.ref(branch))
 	return ok, err
 }
 

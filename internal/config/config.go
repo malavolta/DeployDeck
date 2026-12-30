@@ -203,4 +203,9 @@ type Config struct {
 	// NOT defaulted in applyDefaults: an empty value already carries its
 	// own meaning, so there is nothing to default it TO.
 	ProjectDir string `yaml:"projectDir"`
+
+	// LocalOnly disables every remote-repository operation (git fetch, origin
+	// remote check, gh check, push and PR creation) so DeployDeck runs purely
+	// against local branches. Optional; defaults to false.
+	LocalOnly bool `yaml:"localOnly"`
 }

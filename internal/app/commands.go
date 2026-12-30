@@ -862,7 +862,7 @@ func (m Model) verifyCmd() tea.Cmd {
 	g := m.deps.Git
 	dir := m.deps.GitRoot
 	selected := m.plan.SelectedCommits
-	base := "origin/" + m.plan.TargetBranch
+	base := m.baseRef(m.plan.TargetBranch)
 	ctx := m.ctx()
 	return func() tea.Msg {
 		if len(selected) == 0 {
@@ -948,7 +948,7 @@ func (m Model) deltaCmd() tea.Cmd {
 	target := m.plan.TargetBranch
 	ctx := m.ctx()
 	return func() tea.Msg {
-		from := "origin/" + target
+		from := m.baseRef(target)
 		to := "HEAD"
 		outputDir := filepath.Join(artifactsRoot, deltaBaseDir(cfg), ticket+"-to-"+target)
 
