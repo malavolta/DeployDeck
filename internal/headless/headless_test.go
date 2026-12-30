@@ -398,3 +398,53 @@ func TestStart_AFailedPrerequisiteCheckIsTheError(t *testing.T) {
 		t.Errorf("state = %v, want the error screen", got.State())
 	}
 }
+
+func TestDrive_WithOnUpdateObservesEachTransition(t *testing.T) {
+	m := fake{
+		update: func(f fake, msg tea.Msg) (fake, tea.Cmd) {
+			switch msg {
+			case "one":
+				return f, send("two")
+			case "two":
+				return f, send("three")
+			}
+			return f, nil
+		},
+		waiting: func(f fake) bool { return len(f.seen) >= 3 },
+	}
+
+	var snapshots [][]string
+	got, err := drive(t, context.Background(), m, send("one"), WithOnUpdate(func(cur Model) {
+		f := cur.(fake)
+		cp := make([]string, len(f.seen))
+		copy(cp, f.seen)
+		snapshots = append(snapshots, cp)
+	}))
+	if err != nil {
+		t.Fatalf("Drive: %v", err)
+	}
+	want := [][]string{{"one"}, {"one", "two"}, {"one", "two", "three"}}
+	if !reflect.DeepEqual(snapshots, want) {
+		t.Errorf("snapshots = %v, want %v", snapshots, want)
+	}
+	if !reflect.DeepEqual(got.seen, []string{"one", "two", "three"}) {
+		t.Errorf("final seen = %v", got.seen)
+	}
+}
+
+func TestRunWithOptions_CallsObserverOnAppModel(t *testing.T) {
+	var states []app.State
+	deps := app.Deps{NewChecker: func() (*prereq.Checker, error) { return nil, errors.New("checker unavailable") }}
+	got, err := StartWithOptions(context.Background(), app.New(deps), WithOnUpdate(func(cur Model) {
+		states = append(states, cur.(app.Model).State())
+	}))
+	if err == nil || err.Error() != "checker unavailable" {
+		t.Fatalf("err = %v, want checker unavailable", err)
+	}
+	if got.State() != app.StateError {
+		t.Fatalf("state = %v, want StateError", got.State())
+	}
+	if len(states) == 0 {
+		t.Fatal("expected observer to be called at least once")
+	}
+}

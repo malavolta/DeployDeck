@@ -26,6 +26,7 @@ type resumeArgs struct {
 	// AllowUnvalidated confirms pushing a branch the run did not validate.
 	AllowUnvalidated bool
 	JSON             bool
+	Events           bool
 }
 
 // newResumeCmd builds `resume`: a held run brought back to the screen it
@@ -65,6 +66,7 @@ func newResumeCmd(deps Deps) *cobra.Command {
 			"There is no deploy action and no action cancels a validation or deletes a run's\n" +
 			"branch: those stay in the interactive flow.\n\n" +
 			"With --json the result, errors included, is one JSON document on standard output.\n" +
+			"With --events, newline-delimited JSON progress events are written to standard error.\n" +
 			"Exit status: 0 delivered, 2 held, 3 validation failed, canceled or aborted,\n" +
 			"4 delivered without a pull request, 1 error.",
 		Args:          cobra.NoArgs,
@@ -77,7 +79,11 @@ func newResumeCmd(deps Deps) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 			defer stop()
-			return emitOutcome(cmd.OutOrStdout(), "resume", resumeOutcome(ctx, dir, deps.AgentDeps, args), args.JSON)
+			var emit *eventEmitter
+			if args.Events {
+				emit = newEventEmitter(cmd.ErrOrStderr())
+			}
+			return emitOutcome(cmd.OutOrStdout(), "resume", resumeOutcomeWithObserver(ctx, dir, deps.AgentDeps, args, emit), args.JSON)
 		},
 	}
 
@@ -86,6 +92,7 @@ func newResumeCmd(deps Deps) *cobra.Command {
 	cmd.Flags().BoolVar(&args.ConfirmRecreate, "confirm-recreate", false, "confirm --action recreate, which deletes the existing branch and closes its pull request")
 	cmd.Flags().BoolVar(&args.AllowUnvalidated, "allow-unvalidated", false, "confirm --action continue on a push this run has no successful validation for (a reused branch with nothing new to apply)")
 	cmd.Flags().BoolVar(&args.JSON, "json", false, "print the result as JSON")
+	cmd.Flags().BoolVar(&args.Events, "events", false, "emit newline-delimited JSON progress events to stderr")
 
 	return cmd
 }
@@ -94,9 +101,17 @@ func newResumeCmd(deps Deps) *cobra.Command {
 // decision when one is given, and returns where the run stopped. A decision
 // the run's screen does not accept is an error outcome and has no effect.
 func resumeOutcome(ctx context.Context, dir string, compose func(string) (app.Deps, func(), error), args resumeArgs) app.Outcome {
+	return resumeOutcomeWithObserver(ctx, dir, compose, args, nil)
+}
+
+func resumeOutcomeWithObserver(ctx context.Context, dir string, compose func(string) (app.Deps, func(), error), args resumeArgs, emit *eventEmitter) app.Outcome {
+	finish := func(out app.Outcome) app.Outcome {
+		emit.emitOutcome(out)
+		return out
+	}
 	runID, action := strings.TrimSpace(args.Run), strings.TrimSpace(args.Action)
 	fail := func(err error) app.Outcome {
-		return app.Outcome{Status: app.StatusError, RunID: runID, Error: err.Error()}
+		return finish(app.Outcome{Status: app.StatusError, RunID: runID, Error: err.Error()})
 	}
 	if runID == "" {
 		return fail(errors.New("required flag --run not set"))
@@ -115,7 +130,12 @@ func resumeOutcome(ctx context.Context, dir string, compose func(string) (app.De
 		return fail(err)
 	}
 
-	m, err := headless.Start(ctx, app.New(deps))
+	var opts []headless.Option
+	if emit != nil {
+		opts = append(opts, headless.WithOnUpdate(emit.observeModel))
+	}
+
+	m, err := headless.StartWithOptions(ctx, app.New(deps), opts...)
 	if err != nil {
 		return fail(err)
 	}
@@ -129,24 +149,26 @@ func resumeOutcome(ctx context.Context, dir string, compose func(string) (app.De
 			return fail(errManualTarget(rec.Target))
 		}
 	}
-	if m, err = headless.Run(ctx, next, cmd); err != nil {
-		return interruptedOutcome(ctx, m, err)
+	emit.observeApp(next)
+	if m, err = headless.RunWithOptions(ctx, next, cmd, opts...); err != nil {
+		return finish(interruptedOutcome(ctx, m, err))
 	}
 	if err := m.ResumeErr(); err != nil {
 		return fail(err)
 	}
 	if action == "" {
-		return leaveRun(ctx, m)
+		return finish(leaveRun(ctx, m))
 	}
 
 	next, cmd, err = m.ApplyActionWith(action, app.Consent{Recreate: args.ConfirmRecreate, Unvalidated: args.AllowUnvalidated})
 	if err != nil {
 		// Refused: the run is where the resume found it.
 		at := leaveRun(ctx, m)
-		return app.Outcome{Status: app.StatusError, Ticket: at.Ticket, Target: at.Target, RunID: runID, Branch: at.Branch, Error: err.Error()}
+		return finish(app.Outcome{Status: app.StatusError, Ticket: at.Ticket, Target: at.Target, RunID: runID, Branch: at.Branch, Error: err.Error()})
 	}
-	if m, err = headless.Run(ctx, next, cmd); err != nil {
-		return interruptedOutcome(ctx, m, err)
+	emit.observeApp(next)
+	if m, err = headless.RunWithOptions(ctx, next, cmd, opts...); err != nil {
+		return finish(interruptedOutcome(ctx, m, err))
 	}
 	out := leaveRun(ctx, m)
 	if action == app.ActionAbort && out.Status == app.StatusPlanned {
@@ -154,7 +176,7 @@ func resumeOutcome(ctx context.Context, dir string, compose func(string) (app.De
 		// caller the promotion was given up, not planned.
 		out.Status = app.StatusAborted
 	}
-	return out
+	return finish(out)
 }
 
 func knownAction(action string) bool {

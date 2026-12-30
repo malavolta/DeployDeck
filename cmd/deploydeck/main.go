@@ -87,6 +87,7 @@ func newRootCmd(deps Deps) *cobra.Command {
 	root.AddCommand(newReleaseCmd(deps))
 	root.AddCommand(newPRCmd())
 	root.AddCommand(newJiraCmd(deps))
+	root.AddCommand(newDiscoverCmd())
 	root.AddCommand(newPlanCmd(deps))
 	root.AddCommand(newPromoteCmd(deps))
 	root.AddCommand(newResumeCmd(deps))

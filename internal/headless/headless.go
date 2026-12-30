@@ -34,6 +34,7 @@ const maxSelectionSteps = 32
 
 type options struct {
 	recurring func(tea.Msg) bool
+	onUpdate  func(Model)
 }
 
 // Option configures Drive.
@@ -45,6 +46,13 @@ type Option func(*options)
 // to work, and never once Drive has returned.
 func WithRecurring(recurring func(tea.Msg) bool) Option {
 	return func(o *options) { o.recurring = recurring }
+}
+
+// WithOnUpdate tells Drive to call fn after each model Update transition.
+// fn runs synchronously on the Drive loop goroutine, so it should be fast and
+// non-blocking.
+func WithOnUpdate(fn func(Model)) Option {
+	return func(o *options) { o.onUpdate = fn }
 }
 
 // event is what a running command reports to the loop.
@@ -135,6 +143,9 @@ func Drive(ctx context.Context, m Model, cmd tea.Cmd, opts ...Option) (Model, er
 				return m, fmt.Errorf("headless: Update returned %T, which cannot report whether it waits", next)
 			}
 			m = nm
+			if cfg.onUpdate != nil {
+				cfg.onUpdate(m)
+			}
 			// What a re-poll starts on a waiting model is more re-polling.
 			// Once the model is busy again its commands count like any other.
 			if m.Waiting() && (ev.idle || cfg.recurring(ev.msg)) {
@@ -209,7 +220,16 @@ func sequenceOf(msg tea.Msg) ([]tea.Cmd, bool) {
 
 // Run drives the promotion flow from cmd until it waits for a decision.
 func Run(ctx context.Context, m app.Model, cmd tea.Cmd) (app.Model, error) {
-	final, err := Drive(ctx, m, cmd, WithRecurring(app.Recurring))
+	return RunWithOptions(ctx, m, cmd)
+}
+
+// RunWithOptions drives the promotion flow from cmd until it waits for a
+// decision, applying any additional Drive options (such as WithOnUpdate).
+func RunWithOptions(ctx context.Context, m app.Model, cmd tea.Cmd, opts ...Option) (app.Model, error) {
+	allOpts := make([]Option, 0, len(opts)+1)
+	allOpts = append(allOpts, WithRecurring(app.Recurring))
+	allOpts = append(allOpts, opts...)
+	final, err := Drive(ctx, m, cmd, allOpts...)
 	// The app model's Update always returns an app.Model.
 	return final.(app.Model), err
 }
@@ -219,21 +239,31 @@ func Run(ctx context.Context, m app.Model, cmd tea.Cmd) (app.Model, error) {
 // choice that cannot be made is returned as the error, with the model on the
 // screen that refused it.
 func Prepare(ctx context.Context, m app.Model, sel app.Selection) (app.Model, error) {
-	m, err := Run(ctx, m, m.Init())
+	return PrepareWithOptions(ctx, m, sel)
+}
+
+// PrepareWithOptions is Prepare with additional Drive options.
+func PrepareWithOptions(ctx context.Context, m app.Model, sel app.Selection, opts ...Option) (app.Model, error) {
+	m, err := RunWithOptions(ctx, m, m.Init(), opts...)
 	if err != nil {
 		return m, err
 	}
-	return Select(ctx, m, sel)
+	return SelectWithOptions(ctx, m, sel, opts...)
 }
 
 // Select takes a model that has run its Init to the plan preview of sel.
 func Select(ctx context.Context, m app.Model, sel app.Selection) (app.Model, error) {
+	return SelectWithOptions(ctx, m, sel)
+}
+
+// SelectWithOptions is Select with additional Drive options.
+func SelectWithOptions(ctx context.Context, m app.Model, sel app.Selection, opts ...Option) (app.Model, error) {
 	for step := 0; step < maxSelectionSteps; step++ {
 		next, cmd, done, err := m.ApplySelection(sel)
 		if err != nil || done {
 			return next, err
 		}
-		if m, err = Run(ctx, next, cmd); err != nil {
+		if m, err = RunWithOptions(ctx, next, cmd, opts...); err != nil {
 			return m, err
 		}
 	}
@@ -247,7 +277,12 @@ func Select(ctx context.Context, m app.Model, sel app.Selection) (app.Model, err
 // a cherry-pick in progress is applying, which is how a run held on a
 // conflict looks; any other changed file is named in the error.
 func Start(ctx context.Context, m app.Model) (app.Model, error) {
-	m, err := Run(ctx, m, m.Init())
+	return StartWithOptions(ctx, m)
+}
+
+// StartWithOptions is Start with additional Drive options.
+func StartWithOptions(ctx context.Context, m app.Model, opts ...Option) (app.Model, error) {
+	m, err := RunWithOptions(ctx, m, m.Init(), opts...)
 	if err != nil {
 		return m, err
 	}
@@ -255,7 +290,7 @@ func Start(ctx context.Context, m app.Model) (app.Model, error) {
 	if err != nil {
 		return m, err
 	}
-	if m, err = Run(ctx, next, cmd); err != nil {
+	if m, err = RunWithOptions(ctx, next, cmd, opts...); err != nil {
 		return m, err
 	}
 	if !m.PickInProgress() {

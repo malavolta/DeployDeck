@@ -1,0 +1,89 @@
+{
+  "name": "deploydeck",
+  "displayName": "DeployDeck",
+  "description": "Guided Salesforce commit promotion and validation via the DeployDeck CLI.",
+  "version": "0.1.0",
+  "publisher": "malavolta",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/malavolta/DeployDeck"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "deploydeck",
+          "title": "DeployDeck",
+          "icon": "resources/deploydeck-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "deploydeck": [
+        {
+          "type": "webview",
+          "id": "deploydeck.panel",
+          "name": "DeployDeck"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "deploydeck.open",
+        "title": "DeployDeck: Open Panel"
+      },
+      {
+        "command": "deploydeck.refresh",
+        "title": "DeployDeck: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "deploydeck.doctor",
+        "title": "DeployDeck: Run Doctor"
+      },
+      {
+        "command": "deploydeck.showInstallInstructions",
+        "title": "DeployDeck: Show Install Instructions"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "deploydeck.refresh",
+          "when": "view == deploydeck.panel",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DeployDeck",
+      "properties": {
+        "deploydeck.binaryPath": {
+          "type": "string",
+          "default": "deploydeck",
+          "description": "Path to the deploydeck CLI executable. Leave as 'deploydeck' to resolve from PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "typecheck": "tsc --noEmit -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

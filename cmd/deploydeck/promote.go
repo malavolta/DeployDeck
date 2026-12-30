@@ -17,7 +17,8 @@ import (
 // confirmation of the plan.
 type promoteArgs struct {
 	planArgs
-	Yes bool
+	Yes    bool
+	Events bool
 }
 
 // newPromoteCmd builds `promote`: the promotion flow run without a terminal
@@ -45,6 +46,7 @@ func newPromoteCmd(deps Deps) *cobra.Command {
 			"a promotion whose run is still in flight. Only one command at a time runs on a\n" +
 			"repository (.deploydeck/lock).\n\n" +
 			"With --json the result, errors included, is one JSON document on standard output.\n" +
+			"With --events, newline-delimited JSON progress events are written to standard error.\n" +
 			"Exit status: 0 delivered (or planned), 2 held, 3 validation failed or canceled,\n" +
 			"4 delivered without a pull request (push done, gh unavailable), 1 error.",
 		Args:          cobra.NoArgs,
@@ -57,7 +59,11 @@ func newPromoteCmd(deps Deps) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
 			defer stop()
-			return emitOutcome(cmd.OutOrStdout(), "promote", promoteOutcome(ctx, dir, deps.AgentDeps, args), args.JSON)
+			var emit *eventEmitter
+			if args.Events {
+				emit = newEventEmitter(cmd.ErrOrStderr())
+			}
+			return emitOutcome(cmd.OutOrStdout(), "promote", promoteOutcomeWithObserver(ctx, dir, deps.AgentDeps, args, emit), args.JSON)
 		},
 	}
 
@@ -67,6 +73,7 @@ func newPromoteCmd(deps Deps) *cobra.Command {
 	cmd.Flags().StringSliceVar(&args.Commits, "commits", nil, "commits to promote, as SHAs or unique prefixes, comma-separated; default: the preselected ones")
 	cmd.Flags().BoolVar(&args.Yes, "yes", false, "confirm the plan and run the promotion; without it only the plan is printed")
 	cmd.Flags().BoolVar(&args.JSON, "json", false, "print the result as JSON")
+	cmd.Flags().BoolVar(&args.Events, "events", false, "emit newline-delimited JSON progress events to stderr")
 
 	return cmd
 }
@@ -82,12 +89,20 @@ func errManualTarget(target string) error {
 // Without the confirmation it is planOutcome. Every refusal comes before the
 // plan is confirmed, so it leaves no trace.
 func promoteOutcome(ctx context.Context, dir string, compose func(string) (app.Deps, func(), error), args promoteArgs) app.Outcome {
+	return promoteOutcomeWithObserver(ctx, dir, compose, args, nil)
+}
+
+func promoteOutcomeWithObserver(ctx context.Context, dir string, compose func(string) (app.Deps, func(), error), args promoteArgs, emit *eventEmitter) app.Outcome {
+	finish := func(out app.Outcome) app.Outcome {
+		emit.emitOutcome(out)
+		return out
+	}
 	if !args.Yes {
-		return planOutcome(ctx, dir, compose, args.planArgs)
+		return finish(planOutcome(ctx, dir, compose, args.planArgs))
 	}
 	sel, err := args.selection()
 	fail := func(err error) app.Outcome {
-		return app.Outcome{Status: app.StatusError, Ticket: sel.Ticket, Target: sel.Target, Error: err.Error()}
+		return finish(app.Outcome{Status: app.StatusError, Ticket: sel.Ticket, Target: sel.Target, Error: err.Error()})
 	}
 	if err != nil {
 		return fail(err)
@@ -103,7 +118,12 @@ func promoteOutcome(ctx context.Context, dir string, compose func(string) (app.D
 		return fail(err)
 	}
 
-	m, err := headless.Start(ctx, app.New(deps))
+	var opts []headless.Option
+	if emit != nil {
+		opts = append(opts, headless.WithOnUpdate(emit.observeModel))
+	}
+
+	m, err := headless.StartWithOptions(ctx, app.New(deps), opts...)
 	if err != nil {
 		return fail(err)
 	}
@@ -115,7 +135,7 @@ func promoteOutcome(ctx context.Context, dir string, compose func(string) (app.D
 		// Start let the unresolved files through for a resume, not for this.
 		return fail(errors.New("a cherry-pick is in progress in the repository; resume or abort its run first"))
 	}
-	if m, err = headless.Select(ctx, m, sel); err != nil {
+	if m, err = headless.SelectWithOptions(ctx, m, sel, opts...); err != nil {
 		return fail(err)
 	}
 	if !deps.Config.AutomationFor(sel.Target).Auto {
@@ -126,8 +146,9 @@ func promoteOutcome(ctx context.Context, dir string, compose func(string) (app.D
 	if err != nil {
 		return fail(err)
 	}
-	if m, err = headless.Run(ctx, next, cmd); err != nil {
-		return interruptedOutcome(ctx, m, err)
+	emit.observeApp(next)
+	if m, err = headless.RunWithOptions(ctx, next, cmd, opts...); err != nil {
+		return finish(interruptedOutcome(ctx, m, err))
 	}
-	return leaveRun(ctx, m)
+	return finish(leaveRun(ctx, m))
 }
