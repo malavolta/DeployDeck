@@ -63,4 +63,16 @@ func applyDefaults(cfg *Config) {
 	if len(cfg.Delta.SourceDirs) > 0 && cfg.Delta.OutputDir == "" {
 		cfg.Delta.OutputDir = DefaultDeltaOutputDir
 	}
+	if cfg.CodeAnalyzer.Enabled == nil {
+		cfg.CodeAnalyzer.Enabled = boolPtr(true)
+	}
+	if cfg.CodeAnalyzer.FailOnIncrease == nil {
+		cfg.CodeAnalyzer.FailOnIncrease = boolPtr(true)
+	}
+	if cfg.CodeAnalyzer.ConfigFile == "" {
+		cfg.CodeAnalyzer.ConfigFile = DefaultCodeAnalyzerConfigFile
+	}
+	if cfg.ProfileGuard.Enabled == nil {
+		cfg.ProfileGuard.Enabled = boolPtr(true)
+	}
 }

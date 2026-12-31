@@ -120,6 +120,7 @@ func newChecker(cfg config.Config, r roots) (*prereq.Checker, error) {
 	return &prereq.Checker{
 		GitRoot:       r.GitRoot,
 		ArtifactsRoot: r.ArtifactsRoot,
+		ProjectDir:    r.ProjectDir,
 		Git:           git.New(runner),
 		SF:            salesforce.New(runner),
 		Config:        cfg,

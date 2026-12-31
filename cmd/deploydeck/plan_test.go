@@ -24,6 +24,8 @@ sandboxes:
     testLevel: RunLocalTests
 ticketPatterns:
   - "PROJ-[0-9]+"
+codeAnalyzer:
+  enabled: false
 `
 
 func planGit(t *testing.T, dir string, args ...string) string {

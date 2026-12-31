@@ -22,6 +22,9 @@ type Client interface {
 	Version(ctx context.Context) (VersionInfo, error)
 	// Plugins runs `sf plugins --json`.
 	Plugins(ctx context.Context) ([]Plugin, error)
+	// InstallPlugin runs `sf plugins install <name>` non-interactively via
+	// the injected exec.Runner (no shell).
+	InstallPlugin(ctx context.Context, name string) error
 	// Orgs runs `sf org list --json`.
 	Orgs(ctx context.Context) (OrgList, error)
 	// ValidateDeploy runs `sf project deploy validate --async --json`

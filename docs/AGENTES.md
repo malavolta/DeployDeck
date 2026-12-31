@@ -109,6 +109,10 @@ Cuando `status` es `held`, `screen` dice dónde se detuvo el run y `allowedActio
 | `package_review` | el package está vacío | `el package está vacío` | `override` |
 | `package_review` | hay tipos sensibles | `el package incluye tipos sensibles` | `continue` |
 | `package_review` | hay cambios destructivos | `el package incluye cambios destructivos` | `continue` |
+| `code_analyzer` | aumentaron las violaciones (`origin > target`) | `Code Analyzer detectó nuevas violaciones` | ninguna (el JSON incluye `codeAnalyzer` con `increased` y `violations`) |
+| `code_analyzer` | falló `sf code-analyzer run` | `Code Analyzer falló` | ninguna |
+| `profile_guard` | cambiaron permisos en `*.profile-meta.xml` | `se detectaron cambios de permisos en perfiles` | `continue` (el JSON incluye `profileGuard`) |
+| `profile_guard` | no se pudieron analizar los perfiles | `no se pudieron analizar los perfiles` | `continue` |
 | `queue_review` | falló la consulta de la cola | `no se pudo consultar la cola de deploys` | `continue` |
 | `validation_start` | la validación no pudo iniciarse | `la validación no pudo iniciarse` | ninguna |
 | `succeeded` | la validación no terminó en `Succeeded` (por ejemplo `SucceededPartial`) | `la validación no terminó en Succeeded` | `continue` |
@@ -127,7 +131,9 @@ Qué hace cada acción:
 | --- | --- | --- |
 | `continue` | `cherry_pick_conflict` | Continúa el cherry-pick. Se rechaza mientras queden ficheros sin resolver o con marcas de conflicto |
 | `continue` | `pick_verification` | Genera el delta |
-| `continue` | `package_review` | Confirma el package y consulta la cola |
+| `continue` | `package_review` | Confirma el package y ejecuta Code Analyzer (o consulta la cola si está desactivado) |
+| `continue` | `code_analyzer` | Consulta la cola o revisa permisos de perfiles (solo disponible cuando no hay regresiones ni error) |
+| `continue` | `profile_guard` | Consulta la cola (advertencia: siempre permite continuar) |
 | `continue` | `queue_review` | **Inicia la validación**, también si la consulta de la cola falló |
 | `continue` | `succeeded` | Pasa al push; en un run automático el push y la PR siguen solos |
 | `continue` | `push_preparation`, sin push | **Hace el push**. Si el run no validó nada exige `--allow-unvalidated` |
@@ -388,7 +394,7 @@ Los campos vacíos se omiten.
 
 Etiquetas de `steps`, en orden: `rama de promoción`, `cherry-picks`, `verificación`, `delta`, `package`, `cola de deploys`, `validación`, `push`, `PR`. Estados de un paso: `done`, `running`, `pending`, `held`, `failed`.
 
-Valores de `screen` en los que puede quedar un comando: `plan_preview`, `branch_collision`, `cherry_pick_conflict`, `aborted`, `pick_verification`, `delta_generation`, `package_review`, `queue_review`, `validation_start`, `succeeded`, `failed`, `canceled`, `push_preparation`, `error`. Un error que impide llegar al flujo (un flag, la configuración, un prerequisito, un rechazo) no trae `screen`.
+Valores de `screen` en los que puede quedar un comando: `plan_preview`, `branch_collision`, `cherry_pick_conflict`, `aborted`, `pick_verification`, `delta_generation`, `package_review`, `code_analyzer`, `profile_guard`, `queue_review`, `validation_start`, `succeeded`, `failed`, `canceled`, `push_preparation`, `error`. Un error que impide llegar al flujo (un flag, la configuración, un prerequisito, un rechazo) no trae `screen`.
 
 `package`:
 

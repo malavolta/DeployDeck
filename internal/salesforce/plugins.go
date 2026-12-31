@@ -45,6 +45,29 @@ func (c *client) Plugins(ctx context.Context) ([]Plugin, error) {
 	return plugins, nil
 }
 
+// InstallPlugin runs `sf plugins install <name>` via the Runner seam without a
+// shell. Returns an error if the binary cannot start or exits non-zero.
+func (c *client) InstallPlugin(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("salesforce: plugin name is empty")
+	}
+	result, err := c.runner.Run(ctx, exec.CommandRequest{
+		Name: "sf",
+		Args: []string{"plugins", "install", name},
+	})
+	if err != nil {
+		return fmt.Errorf("salesforce: running sf plugins install %s: %w", name, err)
+	}
+	if result.ExitCode != 0 {
+		detail := strings.TrimSpace(string(result.Stderr))
+		if detail == "" {
+			detail = strings.TrimSpace(string(result.Stdout))
+		}
+		return fmt.Errorf("salesforce: sf plugins install %s exited %d: %s", name, result.ExitCode, detail)
+	}
+	return nil
+}
+
 // flattenOclifPlugins recursively appends each plugin (self, then children)
 // into out, so a plugin nested under another plugin's "children" array is
 // still surfaced as a flat Plugin entry.

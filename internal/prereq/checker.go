@@ -41,10 +41,12 @@ type Checker struct {
 
 	// ArtifactsRoot is where .deploydeck/ actually lives — the gitignore
 	// check's PRIMARY probe and its AddGitignoreEntry fix target (ADR-2:
-	// .deploydeck/ must never relocate for an existing install). No Checker
-	// check runs an `sf project` command, so — unlike app.Deps — there is
-	// deliberately no ProjectDir field here (ADR-4).
+	// .deploydeck/ must never relocate for an existing install).
 	ArtifactsRoot string
+
+	// ProjectDir is the SFDX project root (holds sfdx-project.json and
+	// code-analyzer.yml). When empty, CheckCodeAnalyzer falls back to GitRoot.
+	ProjectDir string
 
 	Git *git.Service
 	SF  salesforce.Client

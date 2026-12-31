@@ -742,6 +742,13 @@ func TestOutcome_AllowedActionsPerScreen(t *testing.T) {
 			{name: "empty", setup: func(m *Model) { m.summary.Empty = true }, want: []string{ActionOverride}},
 			{name: "empty, overridden", setup: func(m *Model) { m.summary.Empty, m.emptyConfirmed = true, true }, want: []string{ActionContinue}},
 		},
+		StateCodeAnalyzer: {
+			{name: "violations block", setup: func(m *Model) { m.analyzerResult.Passed = false }},
+			{name: "passed", setup: func(m *Model) { m.analyzerResult.Passed = true }, want: []string{ActionContinue}},
+		},
+		StateProfileGuard: {
+			{want: []string{ActionContinue}},
+		},
 		StatePushPreparation: {
 			{name: "push confirmation", setup: func(m *Model) { m.pushPhase = pushConfirm }, want: []string{ActionContinue}},
 			{name: "PR pending", setup: authed(pushReady), want: []string{ActionContinue}},

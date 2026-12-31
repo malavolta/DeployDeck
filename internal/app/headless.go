@@ -368,11 +368,15 @@ func resolveCommits(items []git.CommitSelectionItem, refs []string, ticket strin
 func (m Model) Waiting() bool {
 	switch m.state {
 	case StatePrereqCheck:
-		return m.deps.NewChecker == nil || len(m.checks) > 0
+		return !m.pluginInstalling && (m.deps.NewChecker == nil || len(m.checks) > 0)
 	case StateCommitDiscovery, StateBranchCreation, StateCherryPicking, StateValidationPolling:
 		return false
 	case StateDeltaGeneration:
 		return m.deltaErr != nil
+	case StateCodeAnalyzer:
+		return !m.analyzerLoading
+	case StateProfileGuard:
+		return !m.profileGuardLoading
 	case StateValidationStart:
 		return m.validateErr != nil
 	case StateQueueReview:
@@ -475,8 +479,62 @@ type Outcome struct {
 	DestructiveChangesPath string `json:"destructiveChangesPath,omitempty"`
 	// Package is the summary of a generated delta.
 	Package *OutcomePackage `json:"package,omitempty"`
+	// CodeAnalyzer is the structured differential Code Analyzer result when
+	// the run stops on StateCodeAnalyzer.
+	CodeAnalyzer *OutcomeCodeAnalyzer `json:"codeAnalyzer,omitempty"`
+	// ProfileGuard is the structured warning payload when the run stops on
+	// StateProfileGuard.
+	ProfileGuard *OutcomeProfileGuard `json:"profileGuard,omitempty"`
 	// Validation is the result of a standalone validation.
 	Validation *ValidationSummary `json:"validation,omitempty"`
+}
+
+// OutcomeCodeAnalyzer is the structured JSON payload emitted for
+// StateCodeAnalyzer in headless/agent mode.
+type OutcomeCodeAnalyzer struct {
+	Passed             bool               `json:"passed"`
+	AffectedFiles      int                `json:"affectedFiles"`
+	TargetScannedFiles int                `json:"targetScannedFiles"`
+	Increased          []OutcomeRuleDelta `json:"increased,omitempty"`
+	Violations         []OutcomeViolation `json:"violations,omitempty"`
+}
+
+// OutcomeRuleDelta reports a violation count increase for one (file, engine, rule).
+type OutcomeRuleDelta struct {
+	File   string `json:"file"`
+	Engine string `json:"engine"`
+	Rule   string `json:"rule"`
+	Before int    `json:"before"`
+	After  int    `json:"after"`
+	Delta  int    `json:"delta"`
+}
+
+// OutcomeViolation reports one concrete violation contributing to a regression.
+type OutcomeViolation struct {
+	File     string `json:"file"`
+	Engine   string `json:"engine"`
+	Rule     string `json:"rule"`
+	Severity int    `json:"severity"`
+	Line     int    `json:"line"`
+	Column   int    `json:"column,omitempty"`
+	Message  string `json:"message"`
+}
+
+// OutcomeProfileGuard is the structured JSON payload emitted for
+// StateProfileGuard in headless/agent mode.
+type OutcomeProfileGuard struct {
+	ProfilesScanned int                            `json:"profilesScanned"`
+	Changes         []OutcomeProfilePermissionDiff `json:"changes,omitempty"`
+}
+
+// OutcomeProfilePermissionDiff reports one object/field/class permission change
+// in a Salesforce profile XML file.
+type OutcomeProfilePermissionDiff struct {
+	File     string `json:"file"`
+	Category string `json:"category"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Detail   string `json:"detail"`
 }
 
 // OutcomeCommit is one commit of the plan.
@@ -548,6 +606,35 @@ func (m Model) Outcome() Outcome {
 		o.AllowedActions = m.allowedActions()
 		o.Requires = m.requires()
 	}
+	if m.state == StateCodeAnalyzer && !m.analyzerLoading {
+		ca := &OutcomeCodeAnalyzer{
+			Passed:             m.analyzerResult.Passed,
+			AffectedFiles:      m.analyzerResult.AffectedFiles,
+			TargetScannedFiles: m.analyzerResult.TargetScannedFiles,
+		}
+		for _, d := range m.analyzerResult.Increased {
+			ca.Increased = append(ca.Increased, OutcomeRuleDelta{
+				File: d.File, Engine: d.Engine, Rule: d.Rule,
+				Before: d.Before, After: d.After, Delta: d.Delta,
+			})
+		}
+		for _, v := range m.analyzerResult.NewViolations {
+			ca.Violations = append(ca.Violations, OutcomeViolation{
+				File: v.File, Engine: v.Engine, Rule: v.Rule,
+				Severity: v.Severity, Line: v.Line, Column: v.Column, Message: v.Message,
+			})
+		}
+		o.CodeAnalyzer = ca
+	}
+	if m.state == StateProfileGuard && !m.profileGuardLoading {
+		pg := &OutcomeProfileGuard{ProfilesScanned: m.profileGuardResult.ProfilesScanned}
+		for _, ch := range m.profileGuardResult.Changes {
+			pg.Changes = append(pg.Changes, OutcomeProfilePermissionDiff{
+				File: ch.File, Category: ch.Category, Name: ch.Name, Kind: ch.Kind, Detail: ch.Detail,
+			})
+		}
+		o.ProfileGuard = pg
+	}
 	if m.standaloneMode != "" {
 		return m.standaloneOutcome(o)
 	}
@@ -597,6 +684,10 @@ func (m Model) outcomeError() string {
 		return blockingPrereqs(m.checks)
 	case StateDeltaGeneration:
 		err = m.deltaErr
+	case StateCodeAnalyzer:
+		err = m.analyzerErr
+	case StateProfileGuard:
+		err = m.profileGuardErr
 	case StateQueueReview:
 		err = m.queueErr
 	case StateValidationStart:
@@ -689,6 +780,15 @@ func (m Model) allowedActions() []string {
 		return []string{ActionContinue, ActionAbort}
 	case StatePickVerification, StateQueueReview:
 		return []string{ActionContinue}
+	case StateCodeAnalyzer:
+		// Block advancing while Code Analyzer failed or found new violations.
+		if m.analyzerErr == nil && m.analyzerResult.Passed {
+			return []string{ActionContinue}
+		}
+		return nil
+	case StateProfileGuard:
+		// Warning-only: always allow continuing.
+		return []string{ActionContinue}
 	case StatePackageReview:
 		switch {
 		case m.standaloneMode == "delta":
@@ -746,6 +846,8 @@ var screenNames = map[State]string{
 	StatePickVerification:   "pick_verification",
 	StateDeltaGeneration:    "delta_generation",
 	StatePackageReview:      "package_review",
+	StateCodeAnalyzer:       "code_analyzer",
+	StateProfileGuard:       "profile_guard",
 	StateQueueReview:        "queue_review",
 	StateValidationStart:    "validation_start",
 	StateValidationPolling:  "validation_polling",

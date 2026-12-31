@@ -14,20 +14,24 @@ import (
 
 // Hold reasons, shown after pauseLabel.
 const (
-	holdUncleanPick     = "el cherry-pick no terminó limpiamente"
-	holdPartial         = "la promoción es parcial: revisa los ficheros marcados"
-	holdEmptyPackage    = "el package está vacío"
-	holdSensitive       = "el package incluye tipos sensibles"
-	holdDestructive     = "el package incluye cambios destructivos"
-	holdQueueFailed     = "no se pudo consultar la cola de deploys"
-	holdNotSucceeded    = "la validación no terminó en Succeeded"
-	holdNotValidated    = "esta corrida no tiene una validación exitosa"
-	holdPushFailed      = "el push falló"
-	holdPRFailed        = "la creación del PR falló"
-	holdConfiguredStop  = "parada configurada en automation.stops"
-	pauseLabel          = "automático en pausa: "
-	planConsentLine     = "Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR."
-	maxPilotSettleSteps = 8
+	holdUncleanPick            = "el cherry-pick no terminó limpiamente"
+	holdPartial                = "la promoción es parcial: revisa los ficheros marcados"
+	holdEmptyPackage           = "el package está vacío"
+	holdSensitive              = "el package incluye tipos sensibles"
+	holdDestructive            = "el package incluye cambios destructivos"
+	holdCodeAnalyzerViolations = "Code Analyzer detectó nuevas violaciones"
+	holdCodeAnalyzerFailed     = "Code Analyzer falló"
+	holdProfileGuardChanges    = "se detectaron cambios de permisos en perfiles"
+	holdProfileGuardFailed     = "no se pudieron analizar los perfiles"
+	holdQueueFailed            = "no se pudo consultar la cola de deploys"
+	holdNotSucceeded           = "la validación no terminó en Succeeded"
+	holdNotValidated           = "esta corrida no tiene una validación exitosa"
+	holdPushFailed             = "el push falló"
+	holdPRFailed               = "la creación del PR falló"
+	holdConfiguredStop         = "parada configurada en automation.stops"
+	pauseLabel                 = "automático en pausa: "
+	planConsentLine            = "Al confirmar, DeployDeck continúa solo: hace push de la rama y crea el PR."
+	maxPilotSettleSteps        = 8
 )
 
 // pilot is the automatic-flow state of one run.
@@ -91,6 +95,34 @@ var checkpoints = []checkpoint{
 			return ""
 		},
 		advance: Model.confirmPackageReview,
+	},
+	{
+		name: config.CheckpointCodeAnalyzer,
+		at:   func(m Model) bool { return m.state == StateCodeAnalyzer && !m.analyzerLoading },
+		hold: func(m Model) string {
+			switch {
+			case m.analyzerErr != nil:
+				return holdCodeAnalyzerFailed
+			case !m.analyzerResult.Passed:
+				return holdCodeAnalyzerViolations
+			}
+			return ""
+		},
+		advance: Model.advanceCodeAnalyzer,
+	},
+	{
+		name: config.CheckpointProfileGuard,
+		at:   func(m Model) bool { return m.state == StateProfileGuard && !m.profileGuardLoading },
+		hold: func(m Model) string {
+			switch {
+			case m.profileGuardErr != nil:
+				return holdProfileGuardFailed
+			case m.profileGuardResult.HasChanges():
+				return holdProfileGuardChanges
+			}
+			return ""
+		},
+		advance: Model.advanceProfileGuard,
 	},
 	{
 		name: config.CheckpointQueue,
@@ -208,16 +240,20 @@ func flowRank(m Model) int {
 		return 6
 	case StatePackageReview:
 		return 7
-	case StateQueueReview:
+	case StateCodeAnalyzer:
 		return 8
-	case StateValidationStart:
+	case StateProfileGuard:
 		return 9
-	case StateValidationPolling:
+	case StateQueueReview:
 		return 10
-	case StateSucceeded:
+	case StateValidationStart:
 		return 11
+	case StateValidationPolling:
+		return 12
+	case StateSucceeded:
+		return 13
 	case StatePushPreparation:
-		return 12 + int(m.pushPhase)
+		return 14 + int(m.pushPhase)
 	}
 	return 0
 }

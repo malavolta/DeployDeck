@@ -19,13 +19,16 @@ func TestChecker_Check_AllPrerequisitesPass_AllCriticalChecksOK(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".deploydeck/\n"), 0o644); err != nil {
 		t.Fatalf("failed to seed .gitignore: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "code-analyzer.yml"), []byte("engines: {}\n"), 0o644); err != nil {
+		t.Fatalf("failed to seed code-analyzer.yml: %v", err)
+	}
 	runner := exec.NewOSRunner()
-	runGit(t, runner, dir, "add", ".gitignore")
-	runGit(t, runner, dir, "commit", "-m", "chore: ignore .deploydeck/")
+	runGit(t, runner, dir, "add", ".gitignore", "code-analyzer.yml")
+	runGit(t, runner, dir, "commit", "-m", "chore: ignore .deploydeck/ and add code-analyzer.yml")
 
 	sfRunner := exec.NewFakeRunner()
 	sfRunner.When("sf", []string{"--version"}, exec.CommandResult{ExitCode: 0, Stdout: []byte("@salesforce/cli/2.63.6 darwin-arm64 node-v22.11.0\n")})
-	sfRunner.When("sf", []string{"plugins", "--json"}, exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"name":"sfdx-git-delta","version":"5.35.0","children":[]}]`)})
+	sfRunner.When("sf", []string{"plugins", "--json"}, exec.CommandResult{ExitCode: 0, Stdout: []byte(`[{"name":"sfdx-git-delta","version":"5.35.0","children":[]},{"name":"@salesforce/plugin-code-analyzer","version":"5.2.0","children":[]}]`)})
 	sfRunner.When("sf", []string{"org", "list", "--json"}, exec.CommandResult{ExitCode: 0, Stdout: []byte(`{"status":0,"result":{"sandboxes":[{"alias":"uat","username":"a@b.com"}]}}`)})
 
 	lockPath := filepath.Join(t.TempDir(), "lock")

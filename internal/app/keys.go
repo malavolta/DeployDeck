@@ -7,9 +7,11 @@ import (
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/malavolta/DeployDeck/internal/analyzer"
 	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/git"
 	"github.com/malavolta/DeployDeck/internal/github"
+	"github.com/malavolta/DeployDeck/internal/prereq"
 	"github.com/malavolta/DeployDeck/internal/runs"
 )
 
@@ -53,6 +55,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyDeltaGeneration(msg)
 	case StatePackageReview:
 		return m.keyPackageReview(msg)
+	case StateCodeAnalyzer:
+		return m.keyCodeAnalyzer(msg)
+	case StateProfileGuard:
+		return m.keyProfileGuard(msg)
 	case StateQueueReview:
 		return m.keyQueueReview(msg)
 	case StateValidationStart:
@@ -592,14 +598,22 @@ func (m Model) keyMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// when m.repoState is still zero (not yet populated by
 			// onResumeDetect, design's D1 decision) — InProgress==false
 			// falls through unchanged.
+			mode := entry.mode
+			if mode == "" {
+				mode = "delta"
+			}
 			if m.repoState.InProgress {
-				m.notice = "resuelve el cherry-pick en curso antes de iniciar un delta independiente"
+				if mode == "review" {
+					m.notice = "resuelve el cherry-pick en curso antes de iniciar una revisión independiente"
+				} else {
+					m.notice = "resuelve el cherry-pick en curso antes de iniciar un delta independiente"
+				}
 				return m, nil
 			}
-			// Group 3: the delta base-branch picker needs a live branch list
+			// Group 3: the base-branch picker needs a live branch list
 			// to navigate, so dispatch fires standaloneBranchesCmd
 			// immediately (mirrors StateBranchCleanup's load-on-entry).
-			m.standaloneMode = "delta"
+			m.standaloneMode = mode
 			m.state = entry.target
 			return m, m.standaloneBranchesCmd()
 		case StatePackageSelect:
@@ -715,6 +729,27 @@ func (m Model) confirmDeltaSourceSelect() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	base := strings.TrimPrefix(m.branchList[m.branchCursor].Name, "origin/")
+	if m.standaloneMode == "review" {
+		m.plan = git.DeploymentPlan{
+			Ticket:       "review-" + sanitizeBranch(base),
+			TargetBranch: base,
+		}
+		m.notice = ""
+		if m.codeAnalyzerEnabled() {
+			m.analyzerScroll = 0
+			m.analyzerErr = nil
+			m.analyzerResult = analyzer.DiffResult{}
+			m.analyzerLoading = true
+			m.state = StateCodeAnalyzer
+			m, spin := m.startSpinner()
+			return m, tea.Batch(m.codeAnalyzerCmd(), spin)
+		}
+		if m.profileGuardEnabled() {
+			return m.enterProfileGuard()
+		}
+		m.notice = "Code Analyzer y Profile Guard están desactivados en deploydeck.yaml"
+		return m, nil
+	}
 	// Build a FRESH minimal plan (adversarial-review Finding 1): no prior
 	// full-flow SelectedCommits / PackageXMLPath / DestructiveChangesPath /
 	// PromotionBranch may bleed into this standalone delta run. Replacing the
@@ -908,8 +943,46 @@ func (m Model) confirmSandboxSelect() (tea.Model, tea.Cmd) {
 	return m, tea.Batch(m.validateCmd(), spin)
 }
 
+func (m Model) codeAnalyzerPluginMissing() bool {
+	if m.deps.SF == nil {
+		return false
+	}
+	for _, c := range m.checks {
+		if c.Name == prereq.NameCodeAnalyzerPlugin && c.Status == prereq.StatusBlocking {
+			return true
+		}
+	}
+	return false
+}
+
 func (m Model) keyPrereq(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.pluginInstalling {
+		return m, nil
+	}
+	if m.pluginInstallConfirm {
+		switch {
+		case key.Matches(msg, keys.YesAny):
+			m.pluginInstallConfirm = false
+			m.pluginInstalling = true
+			m.pluginInstallErr = nil
+			m.notice = ""
+			m, spin := m.startSpinner()
+			return m, tea.Batch(m.installCodeAnalyzerCmd(), spin)
+		case key.Matches(msg, keys.NoAny):
+			m.pluginInstallConfirm = false
+			return m, nil
+		}
+		return m, nil
+	}
 	switch {
+	case key.Matches(msg, keys.Install):
+		if m.codeAnalyzerPluginMissing() {
+			m.pluginInstallConfirm = true
+			m.pluginInstallErr = nil
+			m.notice = ""
+			return m, nil
+		}
+		return m, nil
 	case key.Matches(msg, keys.Retry):
 		// Retry the prereq check.
 		return m, m.runPrereqCmd()
@@ -1237,7 +1310,31 @@ func (m Model) keyDeltaGeneration(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // elsewhere are left untouched. HU-018's standalone delta (design ADR-3)
 // forks `enter`/`e` into terminal no-ops: standaloneMode=="" — the unchanged
 // full flow — is UNTOUCHED by either branch below.
+func stepScroll(offset, total, rows, delta int) int {
+	cur, _ := scrollWindow(offset, total, rows)
+	next, _ := scrollWindow(cur+delta, total, rows)
+	return next
+}
+
+func scrollDelta(msg tea.KeyMsg, rows int) (int, bool) {
+	switch {
+	case key.Matches(msg, keys.Up):
+		return -1, true
+	case key.Matches(msg, keys.Down):
+		return 1, true
+	case msg.String() == "pgup":
+		return -max(1, rows-1), true
+	case msg.String() == "pgdown":
+		return max(1, rows-1), true
+	}
+	return 0, false
+}
+
 func (m Model) keyPackageReview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if delta, ok := scrollDelta(msg, m.packageReviewRows()); ok {
+		m.packageScroll = stepScroll(m.packageScroll, len(m.packageReviewLines()), m.packageReviewRows(), delta)
+		return m, nil
+	}
 	switch {
 	case key.Matches(msg, keys.Enter):
 		if m.standaloneMode == "delta" {
@@ -1270,19 +1367,107 @@ func (m Model) keyPackageReview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// confirmPackageReview gates on the empty-package override, then enters the
-// HU-009 QueueReview stop and fires queueCmd (own-job identity + active
-// DeployRequest queue).
+// confirmPackageReview gates on the empty-package override, then enters
+// Code Analyzer (when enabled) or the HU-009 QueueReview stop.
 func (m Model) confirmPackageReview() (Model, tea.Cmd) {
 	if m.summary.Empty && !m.emptyConfirmed {
 		m.notice = "un package vacío bloquea la validación: pulsa o para forzar, o e para editar la selección"
 		return m, nil
 	}
 	m.notice = ""
-	m.queueErr = nil
-	m.queueLoading = true
-	m.state = StateQueueReview
-	return m, m.queueCmd()
+	if m.codeAnalyzerEnabled() {
+		m.analyzerScroll = 0
+		m.analyzerErr = nil
+		m.analyzerResult = analyzer.DiffResult{}
+		m.analyzerLoading = true
+		m.state = StateCodeAnalyzer
+		m, spin := m.startSpinner()
+		return m, tea.Batch(m.codeAnalyzerCmd(), spin)
+	}
+	if m.profileGuardEnabled() {
+		return m.enterProfileGuard()
+	}
+	return m.enterQueueReview()
+}
+
+// keyProfileGuard handles the warning-only Profile Permission Guard screen.
+// Users can always press Enter to continue, r to re-scan, Esc to go back, or
+// q to quit.
+func (m Model) keyProfileGuard(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.profileGuardLoading {
+		return m, nil
+	}
+	if delta, ok := scrollDelta(msg, m.profileGuardRows()); ok {
+		m.profileGuardScroll = stepScroll(m.profileGuardScroll, len(m.profileGuardLines()), m.profileGuardRows(), delta)
+		return m, nil
+	}
+	switch {
+	case key.Matches(msg, keys.Enter):
+		if m.standaloneMode == "review" {
+			m.notice = "modo revisión: fin del análisis; pulsa Esc para volver o q para salir"
+			return m, nil
+		}
+		return m.advanceProfileGuard()
+	case key.Matches(msg, keys.Retry):
+		return m.enterProfileGuard()
+	case key.Matches(msg, keys.Esc):
+		m.notice = ""
+		if m.codeAnalyzerEnabled() {
+			m.state = StateCodeAnalyzer
+		} else if m.standaloneMode == "review" {
+			m.state = StateDeltaSourceSelect
+		} else {
+			m.state = StatePackageReview
+		}
+		return m, nil
+	case key.Matches(msg, keys.Quit):
+		return m, m.quitCmd()
+	}
+	return m, nil
+}
+
+// keyCodeAnalyzer handles the differential Code Analyzer screen. Advancing is
+// strictly blocked until violations are resolved (or failOnIncrease is false).
+func (m Model) keyCodeAnalyzer(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.analyzerLoading {
+		return m, nil
+	}
+	if delta, ok := scrollDelta(msg, m.codeAnalyzerRows()); ok {
+		m.analyzerScroll = stepScroll(m.analyzerScroll, len(m.codeAnalyzerLines()), m.codeAnalyzerRows(), delta)
+		return m, nil
+	}
+	switch {
+	case key.Matches(msg, keys.Enter):
+		if m.standaloneMode == "review" {
+			if m.profileGuardEnabled() {
+				return m.enterProfileGuard()
+			}
+			m.notice = "modo revisión: fin del análisis; pulsa Esc para volver o q para salir"
+			return m, nil
+		}
+		if m.analyzerErr == nil && m.analyzerResult.Passed {
+			return m.advanceCodeAnalyzer()
+		}
+		return m, nil
+	case key.Matches(msg, keys.Retry):
+		m.notice = ""
+		m.analyzerScroll = 0
+		m.analyzerErr = nil
+		m.analyzerLoading = true
+		m, spin := m.startSpinner()
+		return m, tea.Batch(m.codeAnalyzerCmd(), spin)
+	case key.Matches(msg, keys.Esc):
+		m.notice = ""
+		if m.standaloneMode == "review" {
+			m.state = StateDeltaSourceSelect
+		} else {
+			m.state = StatePackageReview
+		}
+		return m, nil
+	case key.Matches(msg, keys.Quit):
+		return m, m.quitCmd()
+	}
+	return m, nil
 }
 
 // keyQueueReview handles the HU-009 QueueReview screen (mockup

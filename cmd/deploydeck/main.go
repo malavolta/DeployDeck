@@ -20,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/malavolta/DeployDeck/internal/ai"
+	"github.com/malavolta/DeployDeck/internal/analyzer"
 	"github.com/malavolta/DeployDeck/internal/app"
 	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/delta"
@@ -27,6 +28,7 @@ import (
 	"github.com/malavolta/DeployDeck/internal/git"
 	"github.com/malavolta/DeployDeck/internal/github"
 	"github.com/malavolta/DeployDeck/internal/prereq"
+	"github.com/malavolta/DeployDeck/internal/profileguard"
 	"github.com/malavolta/DeployDeck/internal/runs"
 	"github.com/malavolta/DeployDeck/internal/salesforce"
 	"github.com/malavolta/DeployDeck/internal/secret"
@@ -323,10 +325,12 @@ func defaultRunTUI(dir string) error {
 // defaultRunTUI.
 func composeAppDeps(runner exec.Runner, g *git.Service, cfg config.Config, r roots) app.Deps {
 	return app.Deps{
-		Git:   g,
-		SF:    salesforce.New(runner),
-		Delta: delta.New(runner),
-		GH:    github.New(runner),
+		Git:          g,
+		SF:           salesforce.New(runner),
+		Delta:        delta.New(runner),
+		Analyzer:     analyzer.New(runner),
+		ProfileGuard: profileguard.New(),
+		GH:           github.New(runner),
 		// Runs binds to the ARTIFACTS root — .deploydeck/ must never
 		// relocate for an existing install (design.md ADR-2).
 		Runs:   runs.NewWriter(r.ArtifactsRoot),

@@ -143,7 +143,7 @@ func TestConfig_Validate_Automation(t *testing.T) {
 		{
 			name:    "unknown stop",
 			mutate:  func(c *config.Config) { c.Automation.Stops = []string{"queue", "plan"} },
-			wantErr: `config: automation.stops entry "plan" is not a checkpoint (allowed: verification, package, queue, push, pr)`,
+			wantErr: `config: automation.stops entry "plan" is not a checkpoint (allowed: verification, package, codeAnalyzer, profileGuard, queue, push, pr)`,
 		},
 		{
 			name: "unknown environment mode",

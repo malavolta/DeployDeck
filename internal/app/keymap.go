@@ -21,7 +21,7 @@ type keyMap struct {
 	Yes, YesAny, No, NoAny, DeclineAny, Decline, ConfirmSrc     key.Binding
 	Retry, Continue, Skip, Abort, Edit, EditAny, Delete, Push   key.Binding
 	PR, AI, Update, Quick, Mark, Override, Interrupt, CancelEsc key.Binding
-	Cleanup, Help, HelpClose                                    key.Binding
+	Cleanup, Help, HelpClose, Install                           key.Binding
 }
 
 var keys = keyMap{
@@ -33,7 +33,7 @@ var keys = keyMap{
 	Retry: kb("r"), Continue: kb("c"), Skip: kb("s"), Abort: kb("a"), Edit: kb("e"), EditAny: kb("e", "E"),
 	Delete: kb("d"), Push: kb("p"), PR: kb("g"), AI: kb("a"), Update: kb("u"), Quick: kb("x"),
 	Mark: kb(" ", "space", "x"), Override: kb("o", "O"), Interrupt: kb("ctrl+c"), CancelEsc: kb("c", "esc"),
-	Cleanup: kb("b"), Help: kb("?"), HelpClose: kb("?", "esc"),
+	Cleanup: kb("b"), Help: kb("?"), HelpClose: kb("?", "esc"), Install: kb("i", "I"),
 }
 
 // hint returns a copy of b with footer help and enablement, leaving the shared
@@ -160,7 +160,17 @@ func (m Model) screenBindings() []key.Binding {
 	exit := on(keys.Exit, "Enter/q/Esc", "salir")
 	switch m.state {
 	case StatePrereqCheck:
-		return []key.Binding{on(keys.Retry, "r", "reintentar"), on(keys.Continue, "c", "continuar con warnings"), bBack("salir")}
+		if m.pluginInstalling {
+			return []key.Binding{on(keys.Interrupt, "ctrl+c", "interrumpe")}
+		}
+		if m.pluginInstallConfirm {
+			return []key.Binding{on(keys.YesAny, "y", "instalar"), on(keys.NoAny, "n/Esc", "cancelar")}
+		}
+		bs := []key.Binding{on(keys.Retry, "r", "reintentar")}
+		if m.codeAnalyzerPluginMissing() {
+			bs = append(bs, on(keys.Install, "i", "instalar code-analyzer"))
+		}
+		return append(bs, on(keys.Continue, "c", "continuar con warnings"), bBack("salir"))
 	case StateMainMenu:
 		return []key.Binding{bEnter("seleccionar"), bNav("navegar"),
 			hint(keys.Update, "u", "actualizar", m.updateAvailable && m.deps.CanUpgrade), bBack("salir")}
@@ -203,8 +213,35 @@ func (m Model) screenBindings() []key.Binding {
 		return []key.Binding{hint(keys.Retry, "r", "reintentar", failed), hint(keys.Edit, "e", "editar selección", failed), bQuit()}
 	case StatePackageReview:
 		delta := m.standaloneMode == "delta"
-		return []key.Binding{hint(keys.Override, "o", "override", !delta && m.summary.Empty),
+		return []key.Binding{hint(keys.Nav, "↑/↓", "desplazar", m.packageReviewScrollable()),
+			hint(keys.Override, "o", "override", !delta && m.summary.Empty),
 			hint(keys.Enter, "Enter", "validar", !delta), hint(keys.EditAny, "e", "editar selección", !delta), bQuit()}
+	case StateCodeAnalyzer:
+		if m.analyzerLoading {
+			return []key.Binding{on(keys.Interrupt, "ctrl+c", "interrumpe")}
+		}
+		bs := []key.Binding{hint(keys.Nav, "↑/↓", "desplazar", m.codeAnalyzerScrollable()), on(keys.Retry, "r", "reintentar")}
+		if m.standaloneMode == "review" {
+			if m.profileGuardEnabled() {
+				bs = append([]key.Binding{bEnter("ver perfiles")}, bs...)
+			}
+		} else if m.analyzerErr == nil && m.analyzerResult.Passed {
+			bs = append([]key.Binding{bEnter("continuar")}, bs...)
+		}
+		return append(bs, bEsc("volver"), bQuit())
+	case StateProfileGuard:
+		if m.profileGuardLoading {
+			return []key.Binding{on(keys.Interrupt, "ctrl+c", "interrumpe")}
+		}
+		bs := []key.Binding{hint(keys.Nav, "↑/↓", "desplazar", m.profileGuardScrollable())}
+		if m.standaloneMode != "review" {
+			contLabel := "continuar"
+			if m.profileGuardErr != nil || m.profileGuardResult.HasChanges() {
+				contLabel = "continuar de todas formas"
+			}
+			bs = append(bs, bEnter(contLabel))
+		}
+		return append(bs, on(keys.Retry, "r", "reintentar"), bEsc("volver"), bQuit())
 	case StateQueueReview:
 		retry := "refrescar"
 		if m.queueErr != nil {

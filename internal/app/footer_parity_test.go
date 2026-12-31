@@ -15,7 +15,9 @@ import (
 	"github.com/malavolta/DeployDeck/internal/git"
 	"github.com/malavolta/DeployDeck/internal/github"
 	"github.com/malavolta/DeployDeck/internal/prereq"
+	"github.com/malavolta/DeployDeck/internal/profileguard"
 	"github.com/malavolta/DeployDeck/internal/runs"
+	"github.com/malavolta/DeployDeck/internal/salesforce"
 )
 
 // footerKeys extracts the lower-cased key tokens advertised by the `[ ... ]`
@@ -169,6 +171,21 @@ func parityFixtures() []struct {
 		{"validation start failed", set(StateValidationStart, func(m *Model) { m.validateErr = errStub })},
 		{"package review empty", set(StatePackageReview, func(m *Model) { m.summary.Empty = true })},
 		{"package review delta", set(StatePackageReview, func(m *Model) { m.standaloneMode = "delta" })},
+		{"code analyzer loading", set(StateCodeAnalyzer, func(m *Model) { m.analyzerLoading = true })},
+		{"code analyzer passed", set(StateCodeAnalyzer, func(m *Model) { m.analyzerResult.Passed = true })},
+		{"code analyzer violations", set(StateCodeAnalyzer, func(m *Model) { m.analyzerResult.Passed = false })},
+		{"code analyzer error", set(StateCodeAnalyzer, func(m *Model) { m.analyzerErr = errStub })},
+		{"profile guard loading", set(StateProfileGuard, func(m *Model) { m.profileGuardLoading = true })},
+		{"profile guard clean", set(StateProfileGuard, func(m *Model) {})},
+		{"profile guard warnings", set(StateProfileGuard, func(m *Model) {
+			m.profileGuardResult.Changes = []profileguard.PermissionChange{{File: "Admin.profile-meta.xml", Category: "classAccesses", Name: "A", Kind: "modified", Detail: "enabled: false → true"}}
+		})},
+		{"prereq plugin missing", set(StatePrereqCheck, func(m *Model) {
+			m.deps.SF = salesforce.New(nil)
+			m.checks = []prereq.PrereqCheck{{Name: prereq.NameCodeAnalyzerPlugin, Status: prereq.StatusBlocking}}
+		})},
+		{"prereq plugin install confirm", set(StatePrereqCheck, func(m *Model) { m.pluginInstallConfirm = true })},
+		{"prereq plugin installing", set(StatePrereqCheck, func(m *Model) { m.pluginInstalling = true })},
 		{"cleanup counting", func(m *Model) { *m = cleanupListModel(); m.cleanupPhase = cleanupCounting }},
 		{"cleanup loading", func(m *Model) { *m = cleanupListModel(); m.cleanupPhase = cleanupLoading }},
 		{"cleanup empty", func(m *Model) { *m = cleanupListModel(); m.cleanupBranches = nil }},
@@ -270,6 +287,8 @@ func validPackagePath() string {
 var blockedNotice = map[State][]string{
 	// An empty package needs the explicit `o` override before Enter validates.
 	StatePackageReview: {"enter"},
+	// Blocking prerequisites explain why `c` cannot continue yet.
+	StatePrereqCheck: {"c"},
 }
 
 func isBlockedNotice(s State, k string) bool {

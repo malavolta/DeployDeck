@@ -38,6 +38,12 @@ func (c *Checker) Check(ctx context.Context) ([]PrereqCheck, error) {
 	}
 	all = append(all, versionChecks...)
 
+	caChecks, err := c.CheckCodeAnalyzer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all = append(all, caChecks...)
+
 	repoChecks, err := c.CheckRepository(ctx)
 	if err != nil {
 		return nil, err

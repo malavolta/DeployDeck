@@ -3,6 +3,7 @@ package app
 import (
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/malavolta/DeployDeck/internal/profileguard"
 	"github.com/malavolta/DeployDeck/internal/salesforce"
 )
 
@@ -36,6 +37,46 @@ func (m Model) advanceVerification() (Model, tea.Cmd) {
 	m.state = StateDeltaGeneration
 	m, spin := m.startSpinner()
 	return m, tea.Batch(m.deltaCmd(), spin)
+}
+
+// advanceCodeAnalyzer leaves the passing Code Analyzer screen and enters
+// ProfileGuard (when enabled) or the deploy queue.
+func (m Model) advanceCodeAnalyzer() (Model, tea.Cmd) {
+	if m.analyzerErr != nil || !m.analyzerResult.Passed {
+		return m, nil
+	}
+	m.notice = ""
+	if m.profileGuardEnabled() {
+		return m.enterProfileGuard()
+	}
+	return m.enterQueueReview()
+}
+
+// enterProfileGuard enters StateProfileGuard and starts the XML permission diff.
+func (m Model) enterProfileGuard() (Model, tea.Cmd) {
+	m.notice = ""
+	m.profileGuardScroll = 0
+	m.profileGuardErr = nil
+	m.profileGuardResult = profileguard.CheckResult{}
+	m.profileGuardLoading = true
+	m.state = StateProfileGuard
+	m, spin := m.startSpinner()
+	return m, tea.Batch(m.profileGuardCmd(), spin)
+}
+
+// enterQueueReview enters StateQueueReview and queries the deploy queue.
+func (m Model) enterQueueReview() (Model, tea.Cmd) {
+	m.notice = ""
+	m.queueErr = nil
+	m.queueLoading = true
+	m.state = StateQueueReview
+	return m, m.queueCmd()
+}
+
+// advanceProfileGuard leaves the warning-only profile guard screen and queries
+// the deploy queue (allowed even when permission changes or errors occurred).
+func (m Model) advanceProfileGuard() (Model, tea.Cmd) {
+	return m.enterQueueReview()
 }
 
 // advanceQueue leaves the queue review and starts the validation.

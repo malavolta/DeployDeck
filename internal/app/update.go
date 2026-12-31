@@ -119,6 +119,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.onSpinnerTick()
 	case deltaDoneMsg:
 		return m.onDeltaDone(msg)
+	case codeAnalyzerDoneMsg:
+		return m.onCodeAnalyzerDone(msg)
+	case profileGuardDoneMsg:
+		return m.onProfileGuardDone(msg)
+	case pluginInstallDoneMsg:
+		return m.onPluginInstallDone(msg)
 	case queueDoneMsg:
 		return m.onQueueDone(msg)
 	case validateDoneMsg:
@@ -1009,8 +1015,12 @@ func isSpinnerState(state State) bool {
 func (m Model) spinnerActive() bool {
 	switch m.state {
 	case StatePrereqCheck:
-		// First load only: retries keep previous results and show no spinner.
-		return len(m.checks) == 0
+		// First load or plugin installation animates.
+		return len(m.checks) == 0 || m.pluginInstalling
+	case StateCodeAnalyzer:
+		return m.analyzerLoading
+	case StateProfileGuard:
+		return m.profileGuardLoading
 	case StatePushPreparation:
 		return m.pushPhase == pushPushing || m.pushPhase == pushPRCreating
 	case StateBranchCleanup:
@@ -1077,8 +1087,43 @@ func (m Model) onDeltaDone(msg deltaDoneMsg) (tea.Model, tea.Cmd) {
 		})
 	}
 
+	m.packageScroll = 0
 	m.state = StatePackageReview
 	return m, nil
+}
+
+func (m Model) onCodeAnalyzerDone(msg codeAnalyzerDoneMsg) (tea.Model, tea.Cmd) {
+	if m.state != StateCodeAnalyzer {
+		return m, nil
+	}
+	m.analyzerScroll = 0
+	m.analyzerLoading = false
+	m.analyzerErr = msg.err
+	m.analyzerResult = msg.result
+	m.state = StateCodeAnalyzer
+	return m, nil
+}
+
+func (m Model) onProfileGuardDone(msg profileGuardDoneMsg) (tea.Model, tea.Cmd) {
+	if m.state != StateProfileGuard {
+		return m, nil
+	}
+	m.profileGuardScroll = 0
+	m.profileGuardLoading = false
+	m.profileGuardErr = msg.err
+	m.profileGuardResult = msg.result
+	m.state = StateProfileGuard
+	return m, nil
+}
+
+func (m Model) onPluginInstallDone(msg pluginInstallDoneMsg) (tea.Model, tea.Cmd) {
+	m.pluginInstalling = false
+	if msg.err != nil {
+		m.pluginInstallErr = msg.err
+		return m, nil
+	}
+	m.pluginInstallErr = nil
+	return m, m.runPrereqCmd()
 }
 
 // onQueueDone lands the HU-009 deploy-queue outcome. A Tooling-API-permission

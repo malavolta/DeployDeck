@@ -70,14 +70,16 @@ func TestModel_MainMenu_CursorAndEnterRouting(t *testing.T) {
 		}
 		m = advance(t, m, keyPress("down"))
 		if m.menuCursor != 3 {
-			t.Fatalf("down should move cursor to 3 (Historial de runs), got %d", m.menuCursor)
+			t.Fatalf("down should move cursor to 3 (Revisar rama), got %d", m.menuCursor)
 		}
+		m = advance(t, m, keyPress("down")) // Historial de runs
 		m = advance(t, m, keyPress("down")) // Limpieza de ramas
-		if advance(t, m, keyPress("down")).menuCursor != 4 {
-			t.Error("down at the last entry should clamp at 4")
+		if advance(t, m, keyPress("down")).menuCursor != 5 {
+			t.Error("down at the last entry should clamp at 5")
 		}
 		m = advance(t, m, keyPress("up"))
 		// up walks back to the first entry then clamps.
+		m = advance(t, m, keyPress("up"))
 		m = advance(t, m, keyPress("up"))
 		m = advance(t, m, keyPress("up"))
 		if m.menuCursor != 1 {

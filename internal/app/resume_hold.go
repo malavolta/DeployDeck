@@ -9,7 +9,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/malavolta/DeployDeck/internal/analyzer"
 	"github.com/malavolta/DeployDeck/internal/git"
+	"github.com/malavolta/DeployDeck/internal/profileguard"
 	"github.com/malavolta/DeployDeck/internal/runs"
 	"github.com/malavolta/DeployDeck/internal/salesforce"
 )
@@ -102,6 +104,9 @@ type resumeState struct {
 	// toQueue: a run that was held past the package review walks back to the
 	// queue by itself.
 	toQueue bool
+	// targetHold is the record's HoldPoint when walking back past the package
+	// review so resume stops at CodeAnalyzer or ProfileGuard if held there.
+	targetHold string
 	// commentOwed: the rebuilt result screen held back the validation comment
 	// of its PR. The key that continues the run posts it.
 	commentOwed bool
@@ -129,6 +134,8 @@ var holdLabels = map[string]string{
 	holdPointOf(StatePickVerification): "verificación de los picks",
 	holdPointOf(StateDeltaGeneration):  "generación del delta",
 	holdPointOf(StatePackageReview):    "revisión del package",
+	holdPointOf(StateCodeAnalyzer):     "code analyzer",
+	holdPointOf(StateProfileGuard):     "permisos de perfiles",
 	holdPointOf(StateQueueReview):      "cola de deploys",
 	holdPointOf(StateValidationStart):  "inicio de la validación",
 	holdPointOf(StateSucceeded):        "validación exitosa",
@@ -207,6 +214,10 @@ func (m Model) holdAt() (point string, rest bool) {
 		return held, true
 	case StateDeltaGeneration:
 		return held, m.deltaErr != nil
+	case StateCodeAnalyzer:
+		return held, !m.analyzerLoading
+	case StateProfileGuard:
+		return held, !m.profileGuardLoading
 	case StateQueueReview:
 		return held, !m.queueLoading
 	case StateValidationStart:
@@ -520,6 +531,8 @@ func (m Model) restoreRun(rec runs.Record) Model {
 	m.pickIndex, m.pickTotal = 0, 0
 	m.aborted, m.emptyConfirmed = false, false
 	m.deltaErr, m.queueErr, m.validateErr = nil, nil, nil
+	m.analyzerLoading, m.analyzerErr, m.analyzerResult = false, nil, analyzer.DiffResult{}
+	m.profileGuardLoading, m.profileGuardErr, m.profileGuardResult = false, nil, profileguard.CheckResult{}
 	m.queue, m.queueLoading = nil, false
 	m.pushErr, m.prErr, m.prURL, m.prExisting = nil, nil, "", false
 	m.aiTitle, m.aiDescription, m.aiAccepted, m.aiPending, m.aiErr = "", "", false, false, nil
@@ -740,40 +753,92 @@ func (m Model) rebuildHold(rec runs.Record, report *reportDoneMsg) (tea.Model, t
 		return m, m.preparePRCmd()
 	}
 	// Held past the package review: its confirmation is on the way.
-	m.resume.toQueue = rec.HoldPoint == holdPointOf(StateQueueReview) || rec.HoldPoint == holdPointOf(StateValidationStart)
+	m.resume.toQueue = rec.HoldPoint == holdPointOf(StateCodeAnalyzer) || rec.HoldPoint == holdPointOf(StateProfileGuard) || rec.HoldPoint == holdPointOf(StateQueueReview) || rec.HoldPoint == holdPointOf(StateValidationStart)
+	if m.resume.toQueue {
+		m.resume.targetHold = rec.HoldPoint
+	} else {
+		m.resume.targetHold = ""
+	}
 	return m.advanceVerification()
 }
 
 // continueResume finishes a rebuild that goes through the delta: the package
-// gets its override back and, for a run that was held further on, is
-// confirmed again and the queue queried. The queue is where it stops.
+// gets its override back and, for a run that was held further on, walks back
+// through code analyzer and profile guard to the target hold point.
 func (m Model) continueResume(msg tea.Msg, cmd tea.Cmd) (Model, tea.Cmd) {
-	if _, ok := msg.(deltaDoneMsg); !ok || (!m.resume.emptyOverride && !m.resume.toQueue) {
-		return m, cmd
+	switch msg.(type) {
+	case deltaDoneMsg:
+		if !m.resume.emptyOverride && !m.resume.toQueue {
+			return m, cmd
+		}
+		override, toQueue := m.resume.emptyOverride, m.resume.toQueue
+		targetHold := m.resume.targetHold
+		m.resume.emptyOverride, m.resume.toQueue, m.resume.targetHold = false, false, ""
+		if m.state != StatePackageReview {
+			// The delta failed: its own screen says so.
+			return m, cmd
+		}
+		if override && m.summary.Empty {
+			m.emptyConfirmed = true
+		}
+		if !toQueue {
+			return m, cmd
+		}
+		// Whatever the package checkpoint would hold the pilot for was accepted
+		// when the run went past it. Only a package that is empty now, with no
+		// override, stays here.
+		m, next := m.confirmPackageReview()
+		switch m.state {
+		case StateQueueReview:
+			// Until the queue answers: without permission to read it the flow would
+			// start the validation by itself (onQueueDone).
+			m.resume.toQueue = true
+		case StateCodeAnalyzer:
+			if targetHold == holdPointOf(StateProfileGuard) || targetHold == holdPointOf(StateQueueReview) || targetHold == holdPointOf(StateValidationStart) {
+				m.resume.targetHold = targetHold
+			}
+		case StateProfileGuard:
+			if targetHold == holdPointOf(StateQueueReview) || targetHold == holdPointOf(StateValidationStart) {
+				m.resume.targetHold = targetHold
+			}
+		default:
+			return m, cmd
+		}
+		return m, tea.Batch(cmd, next)
+	case codeAnalyzerDoneMsg:
+		if m.state != StateCodeAnalyzer || m.resume.targetHold == "" {
+			return m, cmd
+		}
+		targetHold := m.resume.targetHold
+		m.resume.targetHold = ""
+		if m.analyzerErr != nil || !m.analyzerResult.Passed {
+			return m, cmd
+		}
+		m, next := m.advanceCodeAnalyzer()
+		switch m.state {
+		case StateProfileGuard:
+			if targetHold == holdPointOf(StateQueueReview) || targetHold == holdPointOf(StateValidationStart) {
+				m.resume.targetHold = targetHold
+			}
+		case StateQueueReview:
+			m.resume.toQueue = true
+		}
+		return m, tea.Batch(cmd, next)
+	case profileGuardDoneMsg:
+		if m.state != StateProfileGuard || m.resume.targetHold == "" {
+			return m, cmd
+		}
+		m.resume.targetHold = ""
+		if m.profileGuardErr != nil || m.profileGuardResult.HasChanges() {
+			return m, cmd
+		}
+		m, next := m.advanceProfileGuard()
+		if m.state == StateQueueReview {
+			m.resume.toQueue = true
+		}
+		return m, tea.Batch(cmd, next)
 	}
-	override, toQueue := m.resume.emptyOverride, m.resume.toQueue
-	m.resume.emptyOverride, m.resume.toQueue = false, false
-	if m.state != StatePackageReview {
-		// The delta failed: its own screen says so.
-		return m, cmd
-	}
-	if override && m.summary.Empty {
-		m.emptyConfirmed = true
-	}
-	if !toQueue {
-		return m, cmd
-	}
-	// Whatever the package checkpoint would hold the pilot for was accepted
-	// when the run went past it. Only a package that is empty now, with no
-	// override, stays here.
-	m, next := m.confirmPackageReview()
-	if m.state != StateQueueReview {
-		return m, cmd
-	}
-	// Until the queue answers: without permission to read it the flow would
-	// start the validation by itself (onQueueDone).
-	m.resume.toQueue = true
-	return m, tea.Batch(cmd, next)
+	return m, cmd
 }
 
 // storedReportPath is the newest report file of the run, "" when it has none.

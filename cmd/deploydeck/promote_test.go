@@ -42,6 +42,8 @@ automation:
   environments:
     QA:
       mode: manual
+codeAnalyzer:
+  enabled: false
 `
 	agentBranch     = "deploy/PROJ-1-to-UAT"
 	agentJob        = "0Af000000000042EAA"
@@ -78,6 +80,8 @@ ticketPatterns:
 automation:
   mode: auto
   stops: [` + stops + `]
+codeAnalyzer:
+  enabled: false
 `
 }
 

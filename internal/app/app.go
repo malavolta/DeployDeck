@@ -19,12 +19,14 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/malavolta/DeployDeck/internal/analyzer"
 	"github.com/malavolta/DeployDeck/internal/config"
 	"github.com/malavolta/DeployDeck/internal/delta"
 	"github.com/malavolta/DeployDeck/internal/gate"
 	"github.com/malavolta/DeployDeck/internal/git"
 	"github.com/malavolta/DeployDeck/internal/github"
 	"github.com/malavolta/DeployDeck/internal/prereq"
+	"github.com/malavolta/DeployDeck/internal/profileguard"
 	"github.com/malavolta/DeployDeck/internal/runs"
 	"github.com/malavolta/DeployDeck/internal/salesforce"
 )
@@ -194,6 +196,15 @@ const (
 	// fields and the shared report sections. Esc returns to history with the
 	// cursor unchanged; q quits. Appended last so no State is renumbered.
 	StateRunDetail
+	// StateCodeAnalyzer runs differential Salesforce Code Analyzer
+	// (`sf code-analyzer run`, target vs. HEAD) between PackageReview and
+	// QueueReview. Violations or execution errors block advancing until fixed.
+	// Appended last so no prior State is renumbered.
+	StateCodeAnalyzer
+	// StateProfileGuard warns when changed *.profile-meta.xml files alter
+	// objectPermissions, fieldPermissions, or classAccesses relative to
+	// origin/<target>. Warning-only: users may still press Enter to advance.
+	StateProfileGuard
 	// stateCount is the number of states. It MUST stay last: the parity test
 	// ranges over every state below it and fails when a state has no fixture.
 	stateCount
@@ -291,6 +302,14 @@ type Deps struct {
 	// Delta generates HU-007 delta packages via `sf sgd source delta`. main()
 	// wires delta.New(runner); nil disables delta generation.
 	Delta *delta.Service
+	// Analyzer runs differential Salesforce Code Analyzer checks between
+	// PackageReview and QueueReview. main() wires analyzer.New(runner); nil
+	// disables the step.
+	Analyzer *analyzer.Service
+	// ProfileGuard checks changed *.profile-meta.xml files for permission
+	// differences relative to origin/<target> (warning-only). main() wires
+	// profileguard.New(); nil disables the step.
+	ProfileGuard *profileguard.Service
 	// Runs persists validation runs under .deploydeck/runs/ (HU-010/011).
 	// main() wires runs.NewWriter(dir); nil disables persistence.
 	Runs *runs.Writer
@@ -492,6 +511,11 @@ type Model struct {
 	reportGen  int
 	// detailScroll is StateRunDetail's top-line offset (clamped on use).
 	detailScroll int
+	// packageScroll, analyzerScroll, and profileGuardScroll are the top-line
+	// offsets for the scrollable review screens (clamped on use).
+	packageScroll      int
+	analyzerScroll     int
+	profileGuardScroll int
 	// runsLoadErr is a failed fresh run-list load fired by the "Historial de
 	// runs" menu entry (onRunHistoryLoaded). A DEDICATED field rendered only
 	// by viewRunHistory — never the shared m.notice — so a stale load error
@@ -698,6 +722,21 @@ type Model struct {
 	// queueLoading is true from entering StateQueueReview (or its `r` refresh)
 	// until queueDoneMsg lands, so the queue screen can animate while it loads.
 	queueLoading bool
+
+	// Code Analyzer (differential target vs. source check)
+	analyzerLoading bool
+	analyzerResult  analyzer.DiffResult
+	analyzerErr     error
+
+	// Profile Permission Guard (warning-only target vs. source check)
+	profileGuardLoading bool
+	profileGuardResult  profileguard.CheckResult
+	profileGuardErr     error
+
+	// Prereq plugin auto-install confirmation (StatePrereqCheck)
+	pluginInstallConfirm bool
+	pluginInstalling     bool
+	pluginInstallErr     error
 }
 
 // menuEntry is one row of HU-018's StateMainMenu (design ADR-1): its display
@@ -709,6 +748,7 @@ type menuEntry struct {
 	label       string
 	description string
 	target      State
+	mode        string
 	implemented bool
 }
 
@@ -730,12 +770,21 @@ var menuEntries = []menuEntry{
 		label:       "Generar delta package",
 		description: "Genera un package.xml de delta contra una rama base, sin validar",
 		target:      StateDeltaSourceSelect,
+		mode:        "delta",
 		implemented: true,
 	},
 	{
 		label:       "Validar package contra sandbox",
 		description: "Valida un package.xml existente contra una sandbox configurada",
 		target:      StatePackageSelect,
+		mode:        "validate",
+		implemented: true,
+	},
+	{
+		label:       "Revisar rama (Code Analyzer + Perfiles)",
+		description: "Analiza HEAD contra una rama base (Code Analyzer y permisos en perfiles)",
+		target:      StateDeltaSourceSelect,
+		mode:        "review",
 		implemented: true,
 	},
 	{

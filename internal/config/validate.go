@@ -93,6 +93,10 @@ func (c Config) Validate() error {
 		return err
 	}
 
+	if err := validateCodeAnalyzer(c); err != nil {
+		return err
+	}
+
 	// Sorted iteration (remediation-pass readability fix): Go's map iteration
 	// order is randomized per range statement, so an unsorted range here made
 	// the reported error target — and therefore the whole error message —

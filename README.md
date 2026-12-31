@@ -16,19 +16,21 @@ Each step is its own screen. After you confirm the plan, DeployDeck goes
 through the screens up to the PR on its own and stops only where something
 needs you (see [Automatic promotion](#automatic-promotion)):
 
-1. **Doctor** — checks `git`, `sf`, `sfdx-git-delta`, `gh`.
+1. **Doctor** — checks `git`, `sf`, `sfdx-git-delta`, `code-analyzer`, `gh`.
 2. **Select** — suggests the ticket from your branch, discovers the commits in
    range, you pick which ones and the target environment.
 3. **Branch** — creates `deploy/<ticket>-to-<target>`, or reuses an existing one
    and appends only the new commits.
 4. **Cherry-pick** — interactive conflict resolution, then post-pick verification.
 5. **Delta** — builds the package with `sfdx-git-delta`.
-6. **PR** — pushes and opens the PR (optional AI title/description + a verifiable
-   signature).
-7. **Validate** — CheckOnly against the org, with real failure detail: component
+6. **Code Analyzer** — runs `sf code-analyzer run` differentially (target vs. `HEAD`) and blocks advancing if new violations appear.
+7. **Profile Guard** — checks changed `*.profile-meta.xml` files for `objectPermissions`, `fieldPermissions`, and `classAccesses` changes (warning-only; you can press `Enter` to continue).
+8. **Validate** — CheckOnly against the org, with real failure detail: component
    `file:line`, test stack traces, per-class coverage below the gate.
-8. **Deploy** — promotes the validated job, optionally behind a per-environment
-   approval gate.
+9. **PR** — pushes and opens the PR (optional AI title/description + a verifiable
+   signature).
+10. **Deploy** — promotes the validated job, optionally behind a per-environment
+    approval gate.
 
 ## Requirements
 
@@ -37,6 +39,7 @@ needs you (see [Automatic promotion](#automatic-promotion)):
 | **git** ≥ 2 | cherry-picks | `brew install git` | `apt install git` / `dnf install git` |
 | **Salesforce CLI (`sf`)** ≥ 2 | validate / deploy | `brew install sf` | `npm i -g @salesforce/cli` |
 | **sfdx-git-delta** ≥ 5 | delta package | `sf plugins install sfdx-git-delta` | same |
+| **Salesforce Code Analyzer (`code-analyzer`)** | differential static analysis (required unless `codeAnalyzer.enabled: false`) | `sf plugins install code-analyzer` | same |
 | **GitHub CLI (`gh`)** | PRs, reviews | `brew install gh` | [cli.github.com](https://cli.github.com/manual/installation) |
 
 Then authenticate what you use — `sf org login web --alias <ALIAS>` per org,
@@ -132,6 +135,24 @@ delta:
   sourceDirs:
     - force-app
   outputDir: .deploydeck/manifest/delta
+
+# Differential Salesforce Code Analyzer (`sf code-analyzer run`). Optional:
+# omit the block and it runs ENABLED by default (blocks doctor/startup if the
+# `code-analyzer` sf plugin or configFile is missing, and blocks advancing on
+# any violation increase vs. origin/<target>). Set enabled: false to opt out.
+codeAnalyzer:
+  enabled: true
+  configFile: code-analyzer.yml   # relative to projectDir
+  # ruleSelector: Recommended     # optional, e.g. Recommended or eslint
+  # maxSeverity: 3                # optional, 1 (Critical) .. 5 (Info)
+  failOnIncrease: true
+
+# Profile Permission Guard (pure Go XML diff over *.profile-meta.xml).
+# Optional: omit the block and it runs ENABLED by default, warning (without
+# blocking) when objectPermissions, fieldPermissions or classAccesses change
+# relative to origin/<target>. Set enabled: false to opt out.
+profileGuard:
+  enabled: true
 
 # --- optional below ---
 
@@ -259,6 +280,10 @@ when something needs a person:
 | Package | the package is empty | `el package está vacío` |
 | Package | it has sensitive metadata types | `el package incluye tipos sensibles` |
 | Package | it has destructive changes | `el package incluye cambios destructivos` |
+| Code Analyzer | new violations appeared (`origin > target`) | `Code Analyzer detectó nuevas violaciones` |
+| Code Analyzer | `sf code-analyzer run` failed | `Code Analyzer falló` |
+| Profile Guard | object/field/class permissions changed in `*.profile-meta.xml` | `se detectaron cambios de permisos en perfiles` |
+| Profile Guard | profile XML could not be parsed/read | `no se pudieron analizar los perfiles` |
 | Deploy queue | the queue query failed | `no se pudo consultar la cola de deploys` |
 | Validation result | the validation did not end in `Succeeded` (e.g. `SucceededPartial`) | `la validación no terminó en Succeeded` |
 | Push | the push failed | `el push falló` |
